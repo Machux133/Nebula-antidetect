@@ -81,7 +81,9 @@ pub struct Proxy {
     pub host: String,
     pub port: u16,
     pub login: String,
+    #[serde(with = "crate::secret")]
     pub password: String,
+    #[serde(with = "crate::secret")]
     pub change_ip_url: String,
     /// Custom DNS servers (`1.1.1.1;8.8.8.8`); empty = whatever the proxy or system resolves.
     pub dns: String,
@@ -370,6 +372,8 @@ pub struct Session {
     pub tags: Vec<String>,
     pub pinned: bool,
     pub trashed: bool,
+    /// Made by the API's run_one_time: deleted when its browser ends, or at the next start if the manager did not see that.
+    pub one_time: bool,
     /// When it went to the trash (0 = unknown); trashed sessions are deleted 72 hours later, like the original.
     pub trashed_at: u64,
     pub warmed: bool,
@@ -446,10 +450,10 @@ pub fn regional_sites(country_code: &str) -> String {
 pub struct Settings {
     pub closed_ports: Vec<u16>,
     pub enable_ip_stats: bool,
+    #[serde(with = "crate::secret")]
     pub ipqs_key: String,
     pub warmup_accept_cookies: bool,
     pub warmup_urls: String,
-    pub prolongate_cookies: bool,
     /// Local API port; 0 = off.
     pub api_port: u16,
     /// Give sessions the Widevine CDM copied from the user's own Edge/Chrome (DRM video).
@@ -466,7 +470,6 @@ impl Default for Settings {
             ipqs_key: String::new(),
             warmup_accept_cookies: true,
             warmup_urls: DEFAULT_WARMUP_URLS.into(),
-            prolongate_cookies: true,
             api_port: 0,
             widevine: true,
             search_engine: "google".into(),
@@ -484,6 +487,7 @@ pub struct Store {
     pub banner_closed: bool,
     pub notifications: Vec<(u64, String)>,
     /// Proxy checker text, kept between runs.
+    #[serde(with = "crate::secret")]
     pub proxy_list: String,
     pub presets: Vec<UserPreset>,
     /// Name of the selected user preset; None = the built-in OS preset.
@@ -574,10 +578,10 @@ impl Store {
         self.sessions.iter_mut().find(|s| s.uuid == uuid)
     }
 
-    /// Deletes sessions (and their profile folders) that have been in the trash for over 72 hours.
+    /// Deletes sessions (and their profile folders) that have been in the trash for over 72 hours, and left-over one-time ones.
     pub fn purge_trash(&mut self) {
         let limit = now().saturating_sub(72 * 3600);
-        let old: Vec<String> = self.sessions.iter().filter(|s| s.trashed && s.trashed_at > 0 && s.trashed_at < limit).map(|s| s.uuid.clone()).collect();
+        let old: Vec<String> = self.sessions.iter().filter(|s| s.one_time || s.trashed && s.trashed_at > 0 && s.trashed_at < limit).map(|s| s.uuid.clone()).collect();
         for id in &old {
             let _ = std::fs::remove_dir_all(profile_dir(id));
         }
@@ -681,6 +685,7 @@ mod trash_tests {
         let t = now();
         let mk = |trashed, at| Session { uuid: uuid::Uuid::new_v4().to_string(), trashed, trashed_at: at, ..Default::default() };
         st.sessions = vec![mk(true, t - 73 * 3600), mk(true, t - 3600), mk(true, 0), mk(false, 0)];
+        st.sessions.push(Session { one_time: true, ..mk(false, 0) });
         st.purge_trash();
         assert_eq!(st.sessions.len(), 3);
     }

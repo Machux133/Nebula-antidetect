@@ -351,7 +351,11 @@ pub fn open_ssh(p: &Proxy) -> Result<SshTunnel, String> {
         Some(f) => cmd.env("SSH_ASKPASS", f).env("SSH_ASKPASS_REQUIRE", "force").env("DISPLAY", "nebula:0"),
         None => cmd.args(["-o", "BatchMode=yes"]),
     };
-    let spawned = cmd.spawn().map_err(|e| format!("Could not run ssh (is OpenSSH installed?): {e}"));
+    let spawned = {
+        let _one = crate::cdp::SPAWN.lock();
+        cmd.spawn()
+    };
+    let spawned = spawned.map_err(|e| format!("Could not run ssh (is OpenSSH installed?): {e}"));
     let out = spawned.and_then(|mut child| {
         let t = Instant::now();
         loop {

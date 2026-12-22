@@ -7,11 +7,11 @@ Values read from `Linken Sphere 2.exe` (Ghidra / string table). "estimated" mean
 |---|---|---|
 | customColor (accent) | #1368CA | `ACCENT` in ui.rs |
 | warmupAcceptCookies | true | `Settings::warmup_accept_cookies` |
-| prolongateCookies | true | `Settings::prolongate_cookies` (stored only) |
+| prolongateCookies | true | not used |
 | enableIpStats | true | `Settings::enable_ip_stats` |
 | ipqsToken | "" | `Settings::ipqs_key` |
 | searchEngine | GOOGLE | not used (browser default) |
-| closed websocket ports (table 0x14276fd00) | 2112, 3389, 5900-5903, 5279, 5939, 5931, 5944, 5950, 6039, 6040, 7070, 63333, 9602, 6565 | `DEFAULT_CLOSED_PORTS`, applied in fp.js |
+| closed websocket ports (table 0x14276fd00) | 2112, 3389, 5900-5903, 5279, 5939, 5931, 5944, 5950, 6039, 6040, 7070, 63333, 9602, 6565 | `DEFAULT_CLOSED_PORTS`, applied by patch 0017 (`wsblock=`) |
 
 ## Local API schemas (strings 0x14279b0d0 … 0x14279e250)
 - Connection types: notSet, socks5, http, ssh, liveSocks5, liveHttp, direct, tor, localhost, freeProxy; port 0..65535. Rebuilt: direct, http, socks5, tor.
@@ -32,7 +32,7 @@ Every session points at one device template (devices.rs). Cores, reported memory
 Template values come from public model specs (estimated; not captured from live machines).
 
 ## Bundled patched Chromium (build.ps1, chromium/patches)
-`0001-nebula-device-values.patch` targets Chromium 158.0.8127.43, the version the original ships (chromium-bin/158.0.8127.43). The manager passes `--nebula-fp=cores=..|ram=..|plat=..|pver=..|arch=..|gpuv=..|gpur=..` (browser.rs `nebula_fp`); the browser forwards it to every renderer. Native overrides: navigator.hardwareConcurrency and deviceMemory (pages and workers), WebGL unmasked vendor/renderer, and User-Agent client hints (platform, version, architecture, bitness) in JS and in Sec-CH-UA-* headers. Canvas, audio and fonts still come from the extension.
+`0001-nebula-device-values.patch` targets Chromium 158.0.8127.43, the version the original ships (chromium-bin/158.0.8127.43). The manager passes `--nebula-fp=cores=..|ram=..|plat=..|pver=..|arch=..|gpuv=..|gpur=..` (browser.rs `nebula_fp`); the browser forwards it to every renderer. Native overrides: navigator.hardwareConcurrency and deviceMemory (pages and workers), WebGL unmasked vendor/renderer, and User-Agent client hints (platform, version, architecture, bitness) in JS and in Sec-CH-UA-* headers. Canvas, audio and fonts are native too (later patches, see README).
 
 ## Estimated (not found in the code)
 - Proxy check timeout 15 s; IP/geo service ip-api.com (the original's service is not in plaintext).

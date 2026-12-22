@@ -76,6 +76,7 @@ impl eframe::App for App {
                 self.toast(format!("Could not save: {e}"));
             }
         }
+        self.close_gently(ctx);
         self.screenshot(ctx);
     }
 }

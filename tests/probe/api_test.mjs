@@ -101,6 +101,10 @@ try {
   // cookies
   [c, r] = await call('POST', '/sessions/import_cookies', { uuid: a, json: [{ domain: '.example.com', name: 'k', value: 'v', path: '/', secure: true, httpOnly: false, expirationDate: 4102444800 }] });
   check('import_cookies json (applied at next start)', c === 200 && r.imported === 1, [c, r]);
+  [c, r] = await call('POST', '/sessions/import_cookies', { uuid: a, json: Array.from({ length: 20000 }, (_, i) => ({ domain: '.example.com', name: `n${i}`, value: 'x'.repeat(100) })) });
+  check('import_cookies over 1 MB', c === 200 && r.imported === 20000, [c, r]);
+  const saved = readFileSync(join(appdata, 'NebulaSessions', 'store.json'), 'utf8');
+  check('the proxy password is encrypted on disk', !/"password": "p"/.test(saved) && /"password": "dpapi:/.test(saved));
   [c, r] = await call('POST', '/sessions/import_cookies', { uuid: a, file_path: 'C:/definitely/missing.json' });
   check('import_cookies missing file is 400', c === 400, [c, r]);
   [c, r] = await call('POST', '/sessions/export_cookies', { uuids: [a], folder_path: join(appdata, 'out') });
@@ -169,12 +173,12 @@ try {
     const w = r[0].uuid;
     [c, r] = await call('POST', '/sessions/start', { uuid: w, headless: true, debug_port: 9811, disable_images: true, chromium_args: '--mute-audio', referrer_values: [{ url: 'https://a.example', replace: 'https://b.example' }] });
     check('start returns the debug port and flags ignored referrer_values', c === 200 && r.debug_port === 9811 && r.ignored?.[0] === 'referrer_values', [c, r]);
-    await sleep(2500);
+    for (let i = 0; i < 20 && !(await v(9811)); i++) await sleep(250);
     check('the browser answers on that port', /Chrome/.test((await v(9811)) ?? ''), await v(9811));
     [c, r] = await call('GET', '/sessions');
     check('status is automationRunning', r.find((x) => x.uuid === w)?.status === 'automationRunning', r);
     [c, r] = await call('POST', '/sessions/import_cookies', { uuid: w, json: [{ domain: '.example.com', name: 'k', value: 'v', path: '/', secure: true, expirationDate: 4102444800 }] });
-    await sleep(1500);
+    check('import into a running browser is confirmed', c === 200 && r.applied === 'now', [c, r]);
     const out = join(appdata, 'cookies-out');
     [c, r] = await call('POST', '/sessions/export_cookies', { uuids: [w], folder_path: out });
     check('export_cookies writes a file', c === 200 && r[0]?.cookie_path && existsSync(r[0].cookie_path), [c, r]);
@@ -194,6 +198,17 @@ try {
     check('delete_backup', r.backups.length === 0, [c, r]);
     [c, r] = await call('GET', '/sessions/actionlog', { uuid: w, action_types: '18,19' });
     check('actionlog has the backup ids 18 and 19', r.actions.some((x) => x.action === 18) && r.actions.some((x) => x.action === 19), r.actions);
+
+    // start and stop at the same time: whatever the order, the session ends stopped
+    [[c, r]] = await Promise.all([call('POST', '/sessions/start', { uuid: w, headless: true }), sleep(30).then(() => call('POST', '/sessions/stop', { uuid: w }))]);
+    [c, r] = await call('GET', `/sessions/${w}`);
+    check('a stop during the start wins', r.status === 'stopped' && !r.busy, r);
+    [c, r] = await call('POST', '/sessions/run_one_time', { count: 3, headless: true });
+    const many = Object.keys(r);
+    [c, r] = await call('GET', '/sessions', { status: 'automationRunning' });
+    check('three browsers start in parallel', many.length === 3 && many.every((x) => r.some((y) => y.uuid === x)), r);
+    [c, r] = await call('POST', '/sessions/stop', { uuids: many });
+    check('and stop together', c === 200, [c, r]);
 
     [c, r] = await call('POST', '/sessions/run_one_time', { count: 1, headless: true });
     const ids = Object.keys(r);

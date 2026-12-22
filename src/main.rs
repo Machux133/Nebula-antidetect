@@ -8,6 +8,7 @@ mod devices;
 mod import;
 mod model;
 mod proxy;
+mod secret;
 mod ui;
 mod warmup;
 mod widevine;

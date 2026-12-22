@@ -1,0 +1,15 @@
+name: test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  manager:
+    runs-on: windows-latest   # the pipe transport and DPAPI are Windows-only
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --locked
+      - run: python -I chromium/tests/noise_selftest.py
+      - run: python -I chromium/tests/check_gl_profiles.py

@@ -8,6 +8,9 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 
+/// Largest request body: cookie files of long-used profiles take several MB.
+const MAX_BODY: u64 = 64 << 20;
+
 pub struct Req {
     pub method: String,
     pub path: String,
@@ -37,6 +40,7 @@ fn respond(c: &mut TcpStream, code: u16, v: &Value) -> std::io::Result<()> {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     write!(c, "HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
@@ -78,7 +82,14 @@ fn handle(mut c: TcpStream, forward: &dyn Fn(Req)) -> std::io::Result<()> {
     if h("origin").is_some() || !h("host").is_some_and(local_host) {
         return respond(&mut c, 403, &json!({"error": "forbidden"}));
     }
-    let want: usize = h("content-length").and_then(|v| v.parse().ok()).unwrap_or(0).min(1 << 20);
+    let want: u64 = h("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    if want > MAX_BODY {
+        respond(&mut c, 413, &json!({"error": format!("the body is larger than {} MB", MAX_BODY >> 20)}))?;
+        // Read what is still being sent: closing on unread data would reset the connection and lose the answer.
+        std::io::copy(&mut c.take(want - body.len() as u64), &mut std::io::sink())?;
+        return Ok(());
+    }
+    let want = want as usize;
     while body.len() < want {
         let n = c.read(&mut buf)?;
         if n == 0 {
@@ -92,7 +103,7 @@ fn handle(mut c: TcpStream, forward: &dyn Fn(Req)) -> std::io::Result<()> {
     }
     let (tx, rx) = channel();
     forward(Req { method, path: path.split('?').next().unwrap_or("").to_string(), body, reply: tx });
-    let (code, v) = rx.recv_timeout(Duration::from_secs(60)).unwrap_or((500, json!({"error": "no answer"})));
+    let (code, v) = rx.recv_timeout(Duration::from_secs(120)).unwrap_or((500, json!({"error": "no answer"})));
     respond(&mut c, code, &v)
 }
 
@@ -106,6 +117,29 @@ mod tests {
         for bad in ["127.0.0.1.evil.example", "127.0.0.1.evil.example:40080", "localhost.evil.example", "evil.example:40080", ""] {
             assert!(!super::local_host(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn big_bodies_arrive_and_too_big_ones_are_told() {
+        use std::io::{Read, Write};
+        let send = |size: u64, body: &[u8]| {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut c = std::net::TcpStream::connect(l.local_addr().unwrap()).unwrap();
+            let t = std::thread::spawn(move || {
+                let _ = super::handle(l.accept().unwrap().0, &|r| r.reply.send((200, r.body["a"].as_str().unwrap().len().into())).unwrap());
+            });
+            write!(c, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: {size}\r\n\r\n").unwrap();
+            c.write_all(body).unwrap();
+            c.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut r = String::new();
+            c.read_to_string(&mut r).unwrap();
+            t.join().unwrap();
+            r
+        };
+        let body = format!("{{\"a\":\"{}\"}}", "x".repeat(3 << 20));
+        let r = send(body.len() as u64, body.as_bytes());
+        assert!(r.starts_with("HTTP/1.1 200") && r.ends_with(&(3 << 20).to_string()), "{r}");
+        assert!(send(super::MAX_BODY + 1, &[b'x'; 100_000]).starts_with("HTTP/1.1 413"));
     }
 
     #[test]

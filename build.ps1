@@ -103,6 +103,7 @@ if (-not $SkipChromium) {
 is_debug = false
 is_component_build = false
 is_official_build = false
+dcheck_always_on = false   # on by default without is_official_build: internal checks that abort the browser and slow it down
 symbol_level = 0
 blink_symbol_level = 0
 v8_symbol_level = 0
@@ -138,7 +139,7 @@ if (Test-Path (Join-Path $Out "chrome.exe")) {
     Set-Content -Encoding ascii (Join-Path $cr "VERSION") $Version   # the manager reads the version from here
     $zip = Join-Path $App "dist\Nebula-$Version-win64.zip"
 } else {
-    Write-Warning "No Chromium build found in ${Out}: packaging the manager alone (it will use an installed Chromium/Edge)."
+    Write-Warning "No Chromium build found in ${Out}: packaging the manager alone; sessions need the chromium folder beside it to start."
     $zip = Join-Path $App "dist\Nebula-manager-win64.zip"
 }
 Compress-Archive -Path (Join-Path $Dist "*") -DestinationPath $zip -Force

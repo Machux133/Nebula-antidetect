@@ -33,11 +33,24 @@ fn body(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
-/// `busy` text while a browser is closing: its profile is still in use, and other jobs' messages must not clear it.
+/// `busy` texts of jobs that own the session's profile: other jobs' messages must not clear them, and closing the program or
+/// answering an API call about the session waits for them.
+const STARTING: &str = "starting";
 const STOPPING: &str = "stopping";
+const BACKING_UP: &str = "backing up";
+const RESTORING: &str = "restoring a backup";
+const REMOVING: &str = "removing data";
+const CLEARING: &str = "clearing the cache";
+const OWNERS: [&str; 6] = [STARTING, STOPPING, BACKING_UP, RESTORING, REMOVING, CLEARING];
+
+type Out = (u16, serde_json::Value);
 
 enum Msg {
+    Started(String, Box<Result<Running, String>>),
     Stopped(String),
+    /// A `job` ended: the log line and the API's answer, or what went wrong.
+    Done(String, Result<(String, serde_json::Value), String>, Option<Sender<Out>>),
+    Cleared(Vec<String>, Sender<Out>, Out),
     Geo(String, GeoInfo),
     Log(String, String),
     Busy(String, Option<String>),
@@ -155,10 +168,12 @@ pub struct App {
     trash_view: bool,
     tag_filter: Option<String>,
     selected: HashSet<String>,
-    /// Sessions made by the API's run_one_time: deleted when their browser ends.
-    one_time: HashSet<String>,
-    /// API replies held until these sessions' browsers have closed.
-    stop_waits: Vec<(Vec<String>, Sender<(u16, serde_json::Value)>, (u16, serde_json::Value))>,
+    /// Stopped while they were still starting: closed as soon as the browser is up.
+    cancel_start: HashSet<String>,
+    /// API replies held until these sessions' browsers have started or closed.
+    waits: Vec<(Vec<String>, Sender<Out>, Out)>,
+    /// The window was closed: it goes once the browsers have.
+    closing: bool,
     edit: Option<EditState>,
     proxy_dlg: Option<ProxyDlg>,
     warm_dlg: Option<WarmDlg>,
@@ -221,8 +236,9 @@ impl App {
             trash_view: false,
             tag_filter: None,
             selected: HashSet::new(),
-            one_time: HashSet::new(),
-            stop_waits: vec![],
+            cancel_start: HashSet::new(),
+            waits: vec![],
+            closing: false,
             edit: None,
             proxy_dlg: None,
             warm_dlg: None,
@@ -295,13 +311,13 @@ impl App {
         }
         let Some(s) = self.store.sessions.iter().find(|s| s.uuid == uuid).cloned() else { return };
         let open = self.running.get(uuid).map(|r| r.conn.clone());
-        let settings = self.store.settings.clone();
+        let (settings, key) = (self.store.settings.clone(), self.ipqs_key());
         let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), uuid.to_string());
         self.busy.insert(id.clone(), what.into());
         std::thread::spawn(move || {
             let res = match open {
                 Some(c) => job(&c, &tx),
-                None => match browser::launch(&settings, &s, headless, None, &[]) {
+                None => match locate_and_launch(&settings, &key, s, &tx, headless, None, &[]) {
                     Ok(mut r) => {
                         let c = r.conn.clone();
                         let out = browser::wait_ready(&c, 30).and_then(|_| job(&c, &tx));
@@ -317,15 +333,38 @@ impl App {
         });
     }
 
+    /// Runs `work` on a stopped session's files off the UI thread; the session is busy with `what` (one of `OWNERS`) meanwhile.
+    fn job(&mut self, ctx: &egui::Context, id: &str, what: &str, reply: Option<Sender<Out>>, work: impl FnOnce() -> Result<(String, serde_json::Value), String> + Send + 'static) {
+        self.busy.insert(id.into(), what.into());
+        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::Done(id, work(), reply));
+            ctx.request_repaint();
+        });
+    }
+
+    fn back_up(&mut self, ctx: &egui::Context, id: &str, reply: Option<Sender<Out>>) {
+        let i = id.to_string();
+        self.job(ctx, id, BACKING_UP, reply, move || crate::backup::create(&i).map(|b| ("Backup created".into(), serde_json::json!({"uuid": i, "id": b}))));
+    }
+
+    fn restore_backup(&mut self, ctx: &egui::Context, id: &str, backup: u64, reply: Option<Sender<Out>>) {
+        let i = id.to_string();
+        self.job(ctx, id, RESTORING, reply, move || crate::backup::restore(&i, backup).map(|_| ("Restored from backup".into(), serde_json::json!({"uuid": i}))));
+    }
+
     fn act(&mut self, ctx: &egui::Context, a: Action) {
         match a {
             Action::Start(id) => {
-                if let Err(e) = self.start_session(ctx, &id, false, None) {
+                if let Err(e) = self.start_session_with(ctx, &id, false, None, false, vec![]) {
                     self.toast(e);
                 }
             }
             Action::Stop(id) => {
                 crate::warmup::cancel(&id); // a warm-up runs a browser of its own, not in `running`
+                if self.busy.get(&id).is_some_and(|b| b == STARTING) {
+                    self.cancel_start.insert(id.clone());
+                }
                 if let Some(mut r) = self.running.remove(&id) {
                     let secs = r.started.elapsed().as_secs();
                     if let Some(s) = self.sess(&id) {
@@ -385,13 +424,7 @@ impl App {
                     self.toast("Stop the session first.");
                     return;
                 }
-                match crate::backup::create(&id) {
-                    Ok(_) => {
-                        self.log(&id, "Backup created");
-                        self.toast(format!("Backup created ({} of {})", crate::backup::list(&id).len(), crate::backup::MAX));
-                    }
-                    Err(e) => self.toast(e),
-                }
+                self.back_up(ctx, &id, None);
             }
             Action::Backups(id) => {
                 self.backup_confirm = None;
@@ -449,17 +482,20 @@ impl App {
                     self.toast("Stop the session first.");
                     return;
                 }
-                let _ = std::fs::remove_dir_all(profile_dir(&id).join("data"));
                 if let Some(s) = self.sess(&id) {
                     s.warmed = false;
                 }
-                self.log(&id, "All browser data removed (cookies, history, cache)");
+                let data = profile_dir(&id).join("data");
+                self.job(ctx, &id, REMOVING, None, move || match std::fs::remove_dir_all(&data) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("Not all browser data could be removed: {e}")),
+                    _ => Ok(("All browser data removed (cookies, history, cache)".into(), serde_json::Value::Null)),
+                });
             }
             Action::Clone(id) => {
                 if let Some(s) = self.store.sessions.iter().find(|s| s.uuid == id).cloned() {
                     let t = now();
                     let name = format!("{} copy", s.name).chars().take(50).collect();
-                    let mut c = Session { uuid: uuid::Uuid::new_v4().to_string(), name, created: t, modified: t, used: 0, run_secs: 0, log: vec![], warmed: false, ..s };
+                    let mut c = Session { uuid: uuid::Uuid::new_v4().to_string(), name, created: t, modified: t, used: 0, run_secs: 0, log: vec![], warmed: false, one_time: false, ..s };
                     c.fp.seed = fastrand::u32(..);
                     c.log("Cloned");
                     self.store.sessions.push(c);
@@ -559,11 +595,7 @@ impl App {
         v.into_iter().map(|s| s.uuid.clone()).collect()
     }
 
-    fn start_session(&mut self, ctx: &egui::Context, id: &str, headless: bool, debug_port: Option<u16>) -> Result<Option<u16>, String> {
-        self.start_session_with(ctx, id, headless, debug_port, false, vec![])
-    }
-
-    /// `disable_images` and `extra_args` (more Chromium switches) apply to this start only; nothing is saved in the session.
+    /// Starts the browser off the UI thread (`Msg::Started` follows) and returns its debug port, if any. `disable_images` and `extra_args` (more Chromium switches) apply to this start only; nothing is saved in the session.
     fn start_session_with(&mut self, ctx: &egui::Context, id: &str, headless: bool, debug_port: Option<u16>, disable_images: bool, extra_args: Vec<String>) -> Result<Option<u16>, String> {
         if let Some(r) = self.running.get(id) {
             return Ok(r.port);
@@ -573,32 +605,51 @@ impl App {
         }
         let mut s = self.store.sessions.iter().find(|s| s.uuid == id && !s.trashed).cloned().ok_or("No such session")?;
         s.misc.disable_images |= disable_images;
-        match browser::launch(&self.store.settings, &s, headless, debug_port, &extra_args) {
+        let (settings, key, tx, ctx, id) = (self.store.settings.clone(), self.ipqs_key(), self.tx.clone(), ctx.clone(), id.to_string());
+        self.busy.insert(id.clone(), STARTING.into());
+        std::thread::spawn(move || {
+            let r = locate_and_launch(&settings, &key, s, &tx, headless, debug_port, &extra_args);
+            let _ = tx.send(Msg::Started(id, Box::new(r)));
+            ctx.request_repaint();
+        });
+        Ok(debug_port)
+    }
+
+    fn started(&mut self, ctx: &egui::Context, id: String, r: Result<Running, String>) {
+        self.busy.remove(&id);
+        let cancelled = self.cancel_start.remove(&id);
+        match r {
             Ok(r) => {
-                if let Some(c) = crate::import::load_pending(id) {
+                if let Some(c) = crate::import::load_pending(&id) {
                     let conn = r.conn.clone();
-                    let p = crate::import::pending_cookies_path(id);
+                    let p = crate::import::pending_cookies_path(&id);
                     std::thread::spawn(move || {
                         if browser::wait_ready(&conn, 30).is_ok() && browser::import_cookies(&conn, &c).is_ok() {
                             let _ = std::fs::remove_file(p);
                         }
                     });
                 }
-                let port = r.port;
-                self.running.insert(id.to_string(), r);
-                if let Some(x) = self.sess(id) {
-                    x.used = now();
+                self.running.insert(id.clone(), r);
+                if let Some(s) = self.sess(&id) {
+                    s.used = now();
+                    let msg = format!("Browser started as {} via {}", devices::get(&s.fp.device).label, s.proxy.short());
+                    let check = s.proxy.kind != ProxyKind::Direct && s.geo.is_none();
+                    self.log(&id, msg);
+                    if check && !cancelled {
+                        self.spawn_check(ctx, &id);
+                    }
                 }
-                let d = devices::get(&s.fp.device).label;
-                self.log(id, format!("Browser started as {d} via {}", s.proxy.short()));
-                if s.proxy.kind != ProxyKind::Direct && s.geo.is_none() {
-                    self.spawn_check(ctx, id);
+                if cancelled {
+                    self.act(ctx, Action::Stop(id));
                 }
-                Ok(port)
             }
             Err(e) => {
-                self.log(id, format!("Could not start: {e}"));
-                Err(e)
+                self.log(&id, format!("Could not start: {e}"));
+                for w in self.waits.iter_mut().filter(|w| w.0.contains(&id)) {
+                    w.2 = (400, serde_json::json!({"error": e}));
+                }
+                self.forget_one_time(&id);
+                self.toast(e);
             }
         }
     }
@@ -648,20 +699,42 @@ impl App {
                 Msg::Geo(id, g) => {
                     let msg = if g.ok { format!("Proxy works: {} {} ({} ms)", g.ip, g.place(), g.latency_ms) } else { format!("Proxy check failed: {}", g.error) };
                     if let Some(s) = self.sess(&id) {
-                        if g.ok && s.fp.geo_from_proxy && s.fp.language == "en-US" {
-                            s.fp.language = guess_language(&g.country_code).into();
-                        }
-                        s.geo = Some(g);
+                        apply_geo(s, g);
                     }
                     self.log(&id, msg);
                 }
                 Msg::Log(id, t) => self.log(&id, t),
+                Msg::Started(id, r) => self.started(ctx, id, *r),
+                Msg::Done(id, r, reply) => {
+                    self.busy.remove(&id);
+                    let out = match r {
+                        Ok((m, v)) => {
+                            self.log(&id, m.clone());
+                            self.toast(m);
+                            (200, v)
+                        }
+                        Err(e) => {
+                            self.toast(e.clone());
+                            (400, serde_json::json!({"error": e}))
+                        }
+                    };
+                    if let Some(d) = self.backup_dlg.as_mut().filter(|d| d.0 == id) {
+                        d.1 = Self::backup_rows(&id);
+                    }
+                    if let Some(r) = reply {
+                        let _ = r.send(out);
+                    }
+                }
+                Msg::Cleared(ids, reply, out) => {
+                    self.busy.retain(|i, _| !ids.contains(i));
+                    let _ = reply.send(out);
+                }
                 Msg::Stopped(id) => {
                     self.busy.remove(&id);
                     self.log(&id, "Browser stopped");
                     self.forget_one_time(&id);
                 }
-                Msg::Busy(id, _) if self.is_stopping(&id) => {}
+                Msg::Busy(id, _) if self.is_owned(&id) => {}
                 Msg::Busy(id, Some(b)) => {
                     self.busy.insert(id, b);
                 }
@@ -687,11 +760,29 @@ impl App {
                 }
             }
         }
-        self.answer_stopped();
+        self.answer_waits();
     }
 
-    fn is_stopping(&self, id: &str) -> bool {
-        self.busy.get(id).is_some_and(|b| b == STOPPING)
+    fn is_owned(&self, id: &str) -> bool {
+        self.busy.get(id).is_some_and(|b| OWNERS.contains(&b.as_str()))
+    }
+
+    /// Closing the window first closes the browsers, so they save their data and their sessions their time. Closing it again
+    /// does not wait.
+    fn close_gently(&mut self, ctx: &egui::Context) {
+        let checks = |b: &String| b == "checking proxy" || b == "changing IP"; // nothing is lost with these
+        let open = !self.running.is_empty() || self.busy.values().any(|b| !checks(b));
+        if ctx.input(|i| i.viewport().close_requested()) && !self.closing && open {
+            self.closing = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            let ids: Vec<String> = self.running.keys().chain(self.busy.keys()).cloned().collect();
+            for id in ids {
+                self.act(ctx, Action::Stop(id));
+            }
+            self.toast("Closing the browsers… Close again to quit without waiting.");
+        } else if self.closing && !open {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     fn poll_running(&mut self) {
@@ -707,6 +798,25 @@ impl App {
             }
         }
     }
+}
+
+/// Takes over a proxy check: the place, and the country's language unless one was chosen.
+fn apply_geo(s: &mut Session, g: GeoInfo) {
+    if g.ok && s.fp.geo_from_proxy && s.fp.language == "en-US" {
+        s.fp.language = guess_language(&g.country_code).into();
+    }
+    s.geo = Some(g);
+}
+
+/// Launches the session's browser, first locating its proxy when time zone and language follow it and the place is not known:
+/// otherwise the first run would have this computer's time zone and the next one the proxy's.
+fn locate_and_launch(settings: &Settings, key: &str, mut s: Session, tx: &Sender<Msg>, headless: bool, port: Option<u16>, args: &[String]) -> Result<Running, String> {
+    if s.proxy.kind != ProxyKind::Direct && s.fp.geo_from_proxy && !s.geo.as_ref().is_some_and(|g| g.ok) {
+        let g = proxy::check(&s.proxy, key);
+        let _ = tx.send(Msg::Geo(s.uuid.clone(), g.clone()));
+        apply_geo(&mut s, g);
+    }
+    browser::launch(settings, &s, headless, port, args)
 }
 
 fn detect() -> Option<(PathBuf, Option<u32>)> {
@@ -980,5 +1090,21 @@ fn geo_line(ui: &mut Ui, g: &GeoInfo) {
         ui.label(RichText::new(t).color(GREEN));
     } else {
         ui.label(RichText::new(format!("✖ {}", g.error)).color(RED));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proxy_check_sets_place_and_language() {
+        let pl = GeoInfo { ok: true, country_code: "PL".into(), timezone: "Europe/Warsaw".into(), ..Default::default() };
+        let mut s = Session::new("t".into(), "d", Preset::Windows);
+        apply_geo(&mut s, pl.clone());
+        assert_eq!((s.fp.language.as_str(), browser::timezone(&s).as_deref()), ("pl-PL", Some("Europe/Warsaw")));
+        s.fp.language = "de-DE".into();
+        apply_geo(&mut s, pl);
+        assert_eq!(s.fp.language, "de-DE", "a chosen language stays");
     }
 }

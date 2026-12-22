@@ -5,7 +5,8 @@
 use super::*;
 use serde_json::{json, Value};
 
-type Out = (u16, Value);
+/// What `route` returns when a thread or a later message answers the request itself.
+const LATER: Out = (0, Value::Null);
 
 fn err(m: impl Into<String>) -> Out {
     (400, json!({"error": m.into()}))
@@ -148,7 +149,7 @@ impl App {
 
     /// A one-time session is deleted, profile and all, when its browser has ended.
     pub(super) fn forget_one_time(&mut self, id: &str) {
-        if self.one_time.remove(id) {
+        if self.store.sessions.iter().any(|s| s.uuid == id && s.one_time) {
             let _ = std::fs::remove_dir_all(profile_dir(id));
             self.store.sessions.retain(|s| s.uuid != id);
             self.dirty = true;
@@ -170,16 +171,23 @@ impl App {
 
     pub(super) fn handle_api(&mut self, ctx: &egui::Context, req: crate::api::Req) {
         let out = self.route(ctx, &req);
-        // A client that stops or deletes a session may go on to use its files, so it hears back when the browser has closed.
-        let stops = matches!((req.method.as_str(), req.path.as_str()), ("POST", "/sessions/stop" | "/sessions/force_stop" | "/sessions/delete") | ("DELETE", "/sessions"));
-        self.stop_waits.push((if stops { ids(&req.body) } else { vec![] }, req.reply, out));
+        if out == LATER {
+            return;
+        }
+        // A client that starts, stops or deletes a session goes on to use it, so it hears back when the browser is up or closed.
+        let wait_for = match (req.method.as_str(), req.path.as_str()) {
+            ("POST", "/sessions/start" | "/sessions/stop" | "/sessions/force_stop" | "/sessions/delete") | ("DELETE", "/sessions") => ids(&req.body),
+            ("POST", "/sessions/run_one_time") => out.1.as_object().map(|o| o.keys().cloned().collect()).unwrap_or_default(),
+            _ => vec![],
+        };
+        self.waits.push((wait_for, req.reply, out));
     }
 
-    /// Sends the API replies that wait for no closing browser any more.
-    pub(super) fn answer_stopped(&mut self) {
-        for (ids, reply, out) in std::mem::take(&mut self.stop_waits) {
-            if ids.iter().any(|i| self.is_stopping(i)) {
-                self.stop_waits.push((ids, reply, out));
+    /// Sends the API replies whose browsers are done starting or closing.
+    pub(super) fn answer_waits(&mut self) {
+        for (ids, reply, out) in std::mem::take(&mut self.waits) {
+            if ids.iter().any(|i| self.is_owned(i)) {
+                self.waits.push((ids, reply, out));
             } else {
                 let _ = reply.send(out);
             }
@@ -283,9 +291,9 @@ impl App {
                 for _ in 0..n {
                     let mut s = self.next_session();
                     s.log("One-time session created through the API");
+                    s.one_time = true;
                     let id = s.uuid.clone();
                     self.store.sessions.push(s);
-                    self.one_time.insert(id.clone());
                     let port = browser::free_port();
                     match self.start_session_with(ctx, &id, b["headless"].as_bool().unwrap_or(false), Some(port), b["disable_images"].as_bool().unwrap_or(false), args.clone()) {
                         Ok(p) => {
@@ -602,16 +610,20 @@ impl App {
                     (Ok(mut c), true) => {
                         let n = c.len();
                         if let Some(r) = self.running.get(&uuid) {
-                            let conn = r.conn.clone();
+                            let (conn, reply, uuid) = (r.conn.clone(), req.reply.clone(), uuid.clone());
                             std::thread::spawn(move || {
-                                let _ = browser::import_cookies(&conn, &c);
+                                let _ = reply.send(match browser::import_cookies(&conn, &c) {
+                                    Ok(n) => (200, json!({"uuid": uuid, "imported": n, "applied": "now"})),
+                                    Err(e) => err(e),
+                                });
                             });
+                            LATER
                         } else {
                             let mut all = crate::import::load_pending(&uuid).unwrap_or_default();
                             all.append(&mut c);
                             crate::import::save_pending(&uuid, &all);
+                            (200, json!({"uuid": uuid, "imported": n, "applied": "at the next start"}))
                         }
-                        (200, json!({"uuid": uuid, "imported": n, "applied": if self.running.contains_key(&uuid) { "now" } else { "at the next start" }}))
                     }
                     (Err(e), _) => err(e),
                     (_, false) => err("No such session"),
@@ -625,25 +637,35 @@ impl App {
                 if let Some(not) = v.iter().find(|i| !self.running.contains_key(*i)) {
                     return err(format!("The session must be running to export its cookies: {not}"));
                 }
-                let folder = b["folder_path"].as_str();
+                let folder = b["folder_path"].as_str().map(String::from);
                 if folder.is_none() && v.len() != 1 {
                     return err("folder_path is required for more than one session");
                 }
-                let mut out = vec![];
-                for i in &v {
-                    let cookies = match browser::export_cookies(&self.running[i].conn) {
-                        Ok(c) => c,
-                        Err(e) => return err(e),
-                    };
-                    let Some(dir) = folder else { return (200, json!(cookies)) }; // no folder: the cookies themselves
-                    let name: String = self.find_session(i).map(|s| s.name.clone()).unwrap_or_default().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-                    let path = std::path::Path::new(dir).join(format!("{name}_{}.json", now()));
-                    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, serde_json::to_vec_pretty(&cookies).unwrap_or_default())) {
-                        return err(format!("Can't write {}: {e}", path.display()));
+                let jobs: Vec<(String, String, browser::Conn)> = v.iter().map(|i| {
+                    let name = self.find_session(i).map(|s| s.name.clone()).unwrap_or_default().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+                    (i.clone(), name, self.running[i].conn.clone())
+                }).collect();
+                let export = move || {
+                    let mut out = vec![];
+                    for (i, name, conn) in &jobs {
+                        let cookies = match browser::export_cookies(conn) {
+                            Ok(c) => c,
+                            Err(e) => return err(e),
+                        };
+                        let Some(dir) = &folder else { return (200, json!(cookies)) }; // no folder: the cookies themselves
+                        let path = std::path::Path::new(dir).join(format!("{name}_{}.json", now()));
+                        if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, serde_json::to_vec_pretty(&cookies).unwrap_or_default())) {
+                            return err(format!("Can't write {}: {e}", path.display()));
+                        }
+                        out.push(json!({"cookie_path": path.to_string_lossy(), "uuid": i}));
                     }
-                    out.push(json!({"cookie_path": path.to_string_lossy(), "uuid": i}));
-                }
-                (200, json!(out))
+                    (200, json!(out))
+                };
+                let reply = req.reply.clone();
+                std::thread::spawn(move || {
+                    let _ = reply.send(export());
+                });
+                LATER
             }
             ("POST", "/sessions/start_warmup") => {
                 let s = match self.find_session(&uuid) {
@@ -738,21 +760,15 @@ impl App {
                 }
                 let bid = b["id"].as_u64();
                 match (req.path.as_str(), bid) {
-                    ("/sessions/backup", _) => match crate::backup::create(&uuid) {
-                        Ok(id) => {
-                            self.log(&uuid, "Backup created");
-                            (200, json!({"uuid": uuid, "id": id}))
-                        }
-                        Err(e) => err(e),
-                    },
+                    ("/sessions/backup", _) => {
+                        self.back_up(ctx, &uuid, Some(req.reply.clone()));
+                        LATER
+                    }
                     (_, None) => err("id of the backup is required (see GET /sessions/backups)"),
-                    ("/sessions/restore_backup", Some(id)) => match crate::backup::restore(&uuid, id) {
-                        Ok(()) => {
-                            self.log(&uuid, "Restored from backup");
-                            (200, json!({"uuid": uuid}))
-                        }
-                        Err(e) => err(e),
-                    },
+                    ("/sessions/restore_backup", Some(id)) => {
+                        self.restore_backup(ctx, &uuid, id, Some(req.reply.clone()));
+                        LATER
+                    }
                     (_, Some(id)) => {
                         crate::backup::delete(&uuid, id);
                         (200, json!({"uuid": uuid}))
@@ -833,19 +849,25 @@ impl App {
             }
             ("POST", "/app/optimize_storage") => {
                 // Caches of the stopped sessions only; cookies, storage and passwords stay.
-                let (mut freed, mut n) = (0, 0);
                 let stopped: Vec<String> = self.store.sessions.iter().filter(|s| !self.running.contains_key(&s.uuid) && !self.busy.contains_key(&s.uuid)).map(|s| s.uuid.clone()).collect();
-                for id in stopped {
-                    let data = profile_dir(&id).join("data");
-                    for rel in ["Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/DawnGraphiteCache", "Default/DawnWebGPUCache", "GrShaderCache", "ShaderCache", "GraphiteDawnCache"] {
-                        let p = data.join(rel);
-                        if p.is_dir() {
-                            freed += dir_size(&p);
-                            n += std::fs::remove_dir_all(&p).is_ok() as u32;
+                self.busy.extend(stopped.iter().map(|i| (i.clone(), CLEARING.to_string())));
+                let (tx, reply, ctx) = (self.tx.clone(), req.reply.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let (mut freed, mut n) = (0, 0);
+                    for id in &stopped {
+                        let data = profile_dir(id).join("data");
+                        for rel in ["Default/Cache", "Default/Code Cache", "Default/GPUCache", "Default/DawnGraphiteCache", "Default/DawnWebGPUCache", "GrShaderCache", "ShaderCache", "GraphiteDawnCache"] {
+                            let p = data.join(rel);
+                            if p.is_dir() {
+                                freed += dir_size(&p);
+                                n += std::fs::remove_dir_all(&p).is_ok() as u32;
+                            }
                         }
                     }
-                }
-                (200, json!({"cleared_folders": n, "freed_bytes": freed}))
+                    let _ = tx.send(Msg::Cleared(stopped, reply, (200, json!({"cleared_folders": n, "freed_bytes": freed}))));
+                    ctx.request_repaint();
+                });
+                LATER
             }
             ("POST", p) if p.starts_with("/app/api_threads_count/") => {
                 let max = std::thread::available_parallelism().map_or(2, |n| n.get());
