@@ -58,6 +58,16 @@ if (-not $SkipChromium) {
     try {
         $marker = Join-Path $Work ".synced-$Version"
         if (-not (Test-Path $marker)) {
+            # The sync puts Chromium's own files back to $Version, so nothing is patched any more: forget the register and the
+            # other versions' markers, and delete the files the patches create, which the sync leaves behind.
+            Remove-Item ".synced-*", ".patches-applied" -ErrorAction SilentlyContinue
+            foreach ($p in Get-ChildItem (Join-Path $App "chromium\patches") -Filter *.patch) {
+                $file = $null
+                foreach ($l in Get-Content $p.FullName) {
+                    if ($l -match '^diff --git a/(.+) b/') { $file = $Matches[1] }
+                    elseif ($l -match '^new file mode') { Remove-Item (Join-Path "src" $file) -ErrorAction SilentlyContinue }
+                }
+            }
             Set-Content -Encoding ascii .gclient 'solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git", "managed": False, "custom_deps": {}, "custom_vars": {}}]'
             Run gclient @("sync", "--revision", "src@refs/tags/$Version", "--no-history", "--nohooks", "-D", "--force", "--reset")
             Run gclient @("runhooks")

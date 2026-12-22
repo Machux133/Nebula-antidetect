@@ -8,7 +8,7 @@ Patches in `patches/` are applied in name order on a clean checkout of one tag (
 3. For each FAIL: open the scratch repo, redo the edit by hand on the new code (the patches are small, anchor lines are quoted in the hunks), then
    `git diff <file>` and replace that file's part of the patch. A file "gone from the tag" was moved/renamed upstream: find it with code search and update the path.
 4. Re-run step 2 until every patch is OK. Compile-level breakage (renamed APIs) is only visible in a real build.
-5. Bump `$Version` in `build.ps1` and the version note in `README.md`, run `build.ps1`, then rerun the fingerprint checks (README roadmap item 1).
+5. (`build.ps1` starts the patches afresh on a version change: hand edits in the checkout are lost, so put them in a patch first.) Bump `$Version` in `build.ps1` and the version note in `README.md`, run `build.ps1`, then rerun the fingerprint checks (README roadmap item 1).
 
 Chromium-vs-Chrome gaps that a source patch cannot close (see `0006-nebula-brand.patch` for the ones that can):
 - **Widevine / EME**: solved without shipping Google's binary: the build sets `enable_widevine = true` and `src/widevine.rs` copies the CDM from the user's own Edge/Chrome (see README, "Widevine"). Re-test after a version bump: `tests/probe/extra6.html`.
