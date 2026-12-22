@@ -69,7 +69,15 @@ if (-not $SkipChromium) {
                 }
             }
             Set-Content -Encoding ascii .gclient 'solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git", "managed": False, "custom_deps": {}, "custom_vars": {}}]'
-            Run gclient @("sync", "--revision", "src@refs/tags/$Version", "--no-history", "--nohooks", "-D", "--force", "--reset")
+            $rev = "refs/tags/$Version"
+            if (Test-Path "src\.git") {
+                # In an existing checkout gclient would fetch every branch, which hangs on a --no-history one; it skips that for
+                # a commit it already has, so fetch the one tag here (about a minute).
+                Run git @("-C", "src", "fetch", "--depth", "1", "--no-tags", "origin", "+${rev}:$rev")
+                $rev = git -C src rev-parse --verify "$rev^{commit}"
+                if ($LASTEXITCODE -ne 0) { throw "tag $Version is not in the checkout" }
+            }
+            Run gclient @("sync", "--revision", "src@$rev", "--no-history", "--nohooks", "-D", "--force", "--reset")
             Run gclient @("runhooks")
             Set-Content $marker $Version
         }
