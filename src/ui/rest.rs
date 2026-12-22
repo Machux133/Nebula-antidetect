@@ -170,7 +170,20 @@ impl App {
 
     pub(super) fn handle_api(&mut self, ctx: &egui::Context, req: crate::api::Req) {
         let out = self.route(ctx, &req);
-        let _ = req.reply.send(out);
+        // A client that stops or deletes a session may go on to use its files, so it hears back when the browser has closed.
+        let stops = matches!((req.method.as_str(), req.path.as_str()), ("POST", "/sessions/stop" | "/sessions/force_stop" | "/sessions/delete") | ("DELETE", "/sessions"));
+        self.stop_waits.push((if stops { ids(&req.body) } else { vec![] }, req.reply, out));
+    }
+
+    /// Sends the API replies that wait for no closing browser any more.
+    pub(super) fn answer_stopped(&mut self) {
+        for (ids, reply, out) in std::mem::take(&mut self.stop_waits) {
+            if ids.iter().any(|i| self.is_stopping(i)) {
+                self.stop_waits.push((ids, reply, out));
+            } else {
+                let _ = reply.send(out);
+            }
+        }
     }
 
     fn route(&mut self, ctx: &egui::Context, req: &crate::api::Req) -> Out {

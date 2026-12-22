@@ -532,14 +532,32 @@ impl Store {
 }
 
 impl Store {
-    pub fn load() -> Store {
-        let mut s: Store = std::fs::read_to_string(data_dir().join("store.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_else(Store::fresh);
+    /// The saved store and, when it was damaged, a message for the user. An error means the file is there but can be neither
+    /// read nor set aside: starting anyway would overwrite it.
+    pub fn load() -> Result<(Store, Option<String>), String> {
+        Store::load_from(&data_dir())
+    }
+
+    fn load_from(dir: &std::path::Path) -> Result<(Store, Option<String>), String> {
+        let file = dir.join("store.json");
+        let (mut s, warning) = match std::fs::read(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Store::fresh(), None),
+            Err(e) => return Err(format!("Could not read {}: {e}", file.display())),
+            Ok(b) => match serde_json::from_slice::<Store>(&b) {
+                Ok(s) => (s, None),
+                Err(e) => {
+                    let aside = dir.join(format!("store.damaged-{}.json", uuid::Uuid::new_v4()));
+                    std::fs::rename(&file, &aside).map_err(|r| format!("{} is damaged ({e}) and could not be set aside: {r}", file.display()))?;
+                    let w = format!("The session list could not be read ({e}). It was kept as {}; the browser profiles are untouched.", aside.display());
+                    let mut s = Store::fresh();
+                    s.notify(w.clone());
+                    (s, Some(w))
+                }
+            },
+        };
         s.ensure_desktop();
         s.purge_trash();
-        s
+        Ok((s, warning))
     }
 
     /// First start: one sample session, like the original's "Desktop preset 1".
@@ -626,6 +644,35 @@ mod trash_tests {
     #[test]
     fn tags_are_limited_and_unique() {
         assert_eq!(clean_tags(" a, b ,a,,abcdefghijklmnopqrstuvwxyz"), vec!["a", "b", "abcdefghijklmnopqrst"]);
+    }
+
+    #[test]
+    fn damaged_store_is_kept_aside() {
+        let d = std::env::temp_dir().join(format!("nebula-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("store.json");
+        assert!(Store::load_from(&d).unwrap().1.is_none(), "a first start is not a damaged store");
+
+        let mut st = Store::fresh();
+        st.sessions[0].name = "mine".into();
+        let good = serde_json::to_string(&st).unwrap();
+        std::fs::write(&file, &good).unwrap();
+        let (s, w) = Store::load_from(&d).unwrap();
+        assert!(s.sessions[0].name == "mine" && w.is_none() && file.exists());
+
+        // One value this version does not know makes the whole file unreadable.
+        let bad = good.replacen("\"Direct\"", "\"Shadowsocks\"", 1);
+        assert_ne!(good, bad);
+        std::fs::write(&file, &bad).unwrap();
+        let (s, w) = Store::load_from(&d).unwrap();
+        assert!(w.is_some() && s.notifications.len() == 1);
+        assert!(!file.exists(), "the next save must not replace it");
+        let kept = std::fs::read_dir(&d).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("store.damaged-")).unwrap();
+        assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), bad);
+
+        std::fs::create_dir(&file).unwrap(); // there, but not readable as a file
+        assert!(Store::load_from(&d).is_err(), "an unreadable store is not treated as a first start");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

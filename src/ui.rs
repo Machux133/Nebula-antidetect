@@ -33,7 +33,11 @@ fn body(size: f32) -> FontId {
     FontId::proportional(size)
 }
 
+/// `busy` text while a browser is closing: its profile is still in use, and other jobs' messages must not clear it.
+const STOPPING: &str = "stopping";
+
 enum Msg {
+    Stopped(String),
     Geo(String, GeoInfo),
     Log(String, String),
     Busy(String, Option<String>),
@@ -153,6 +157,8 @@ pub struct App {
     selected: HashSet<String>,
     /// Sessions made by the API's run_one_time: deleted when their browser ends.
     one_time: HashSet<String>,
+    /// API replies held until these sessions' browsers have closed.
+    stop_waits: Vec<(Vec<String>, Sender<(u16, serde_json::Value)>, (u16, serde_json::Value))>,
     edit: Option<EditState>,
     proxy_dlg: Option<ProxyDlg>,
     warm_dlg: Option<WarmDlg>,
@@ -181,7 +187,10 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, shot: Option<PathBuf>) -> App {
         setup_style(&cc.egui_ctx);
         let (tx, rx) = channel();
-        let store = Store::load();
+        let (store, warning) = Store::load().unwrap_or_else(|e| {
+            rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Nebula Sessions").set_description(&e).show();
+            std::process::exit(1)
+        });
         if store.settings.api_port > 0 {
             let (atx, actx) = (tx.clone(), cc.egui_ctx.clone());
             if let Err(e) = crate::api::start(store.settings.api_port, move |r| {
@@ -213,6 +222,7 @@ impl App {
             tag_filter: None,
             selected: HashSet::new(),
             one_time: HashSet::new(),
+            stop_waits: vec![],
             edit: None,
             proxy_dlg: None,
             warm_dlg: None,
@@ -227,11 +237,11 @@ impl App {
             help: false,
             ports_open: false,
             new_desktop: None,
-            toast: None,
+            dirty: warning.is_some(),
+            toast: warning.map(|w| (w, Instant::now())),
             stars,
             shot,
             frames: 0,
-            dirty: false,
             browser,
         }
     }
@@ -261,7 +271,7 @@ impl App {
     fn spawn_check(&mut self, ctx: &egui::Context, uuid: &str) {
         let Some(s) = self.store.sessions.iter().find(|s| s.uuid == uuid) else { return };
         let (p, key, tx, ctx, id) = (s.proxy.clone(), self.ipqs_key(), self.tx.clone(), ctx.clone(), uuid.to_string());
-        self.busy.insert(id.clone(), "checking proxy".into());
+        self.busy.entry(id.clone()).or_insert("checking proxy".into());
         std::thread::spawn(move || {
             let g = proxy::check(&p, &key);
             let _ = tx.send(Msg::Geo(id.clone(), g));
@@ -317,13 +327,19 @@ impl App {
             Action::Stop(id) => {
                 crate::warmup::cancel(&id); // a warm-up runs a browser of its own, not in `running`
                 if let Some(mut r) = self.running.remove(&id) {
-                    r.stop();
                     let secs = r.started.elapsed().as_secs();
                     if let Some(s) = self.sess(&id) {
                         s.run_secs += secs;
                     }
-                    self.log(&id, "Browser stopped");
-                    self.forget_one_time(&id);
+                    self.dirty = true;
+                    self.busy.insert(id.clone(), STOPPING.into());
+                    let (tx, ctx) = (self.tx.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        r.stop();
+                        drop(r); // its proxy relay goes with it
+                        let _ = tx.send(Msg::Stopped(id));
+                        ctx.request_repaint();
+                    });
                 }
             }
             Action::Check(id) => self.spawn_check(ctx, &id),
@@ -334,7 +350,7 @@ impl App {
                     return;
                 }
                 let (tx, c, i, key) = (self.tx.clone(), ctx.clone(), id.clone(), self.ipqs_key());
-                self.busy.insert(id, "changing IP".into());
+                self.busy.entry(id).or_insert("changing IP".into());
                 std::thread::spawn(move || {
                     let m = match proxy::change_ip(&p.change_ip_url) {
                         Ok(r) => format!("IP change requested ({r})"),
@@ -466,6 +482,10 @@ impl App {
                 self.dirty = true;
             }
             Action::Purge(id) => {
+                if self.busy.contains_key(&id) {
+                    self.toast("This session is busy, try again when it finishes.");
+                    return;
+                }
                 let _ = std::fs::remove_dir_all(profile_dir(&id));
                 self.store.sessions.retain(|s| s.uuid != id);
                 self.dirty = true;
@@ -636,6 +656,12 @@ impl App {
                     self.log(&id, msg);
                 }
                 Msg::Log(id, t) => self.log(&id, t),
+                Msg::Stopped(id) => {
+                    self.busy.remove(&id);
+                    self.log(&id, "Browser stopped");
+                    self.forget_one_time(&id);
+                }
+                Msg::Busy(id, _) if self.is_stopping(&id) => {}
                 Msg::Busy(id, Some(b)) => {
                     self.busy.insert(id, b);
                 }
@@ -661,6 +687,11 @@ impl App {
                 }
             }
         }
+        self.answer_stopped();
+    }
+
+    fn is_stopping(&self, id: &str) -> bool {
+        self.busy.get(id).is_some_and(|b| b == STOPPING)
     }
 
     fn poll_running(&mut self) {

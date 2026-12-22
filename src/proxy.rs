@@ -164,16 +164,14 @@ fn serve(mut c: TcpStream, proxy: &Proxy) -> io::Result<()> {
     let mut p = [0u8; 2];
     c.read_exact(&mut p)?;
     let port = u16::from_be_bytes(p);
-    let host = if proxy.kind != ProxyKind::Tor && !proxy.dns.trim().is_empty() && host.parse::<IpAddr>().is_err() {
-        dns_resolve(&proxy.dns, &host).unwrap_or(host)
-    } else {
-        host
-    };
     if r[1] != 1 {
         c.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0])?;
         return Ok(());
     }
-    let up = match upstream(proxy, &host, port) {
+    let Some(host) = target_host(proxy, host) else {
+        return c.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+    };
+    let up = match upstream(proxy, &host, port, Duration::from_secs(CHECK_TIMEOUT_SECS)) {
         Ok(u) => u,
         Err(e) => {
             c.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0])?;
@@ -185,19 +183,29 @@ fn serve(mut c: TcpStream, proxy: &Proxy) -> io::Result<()> {
     pipe(c, up)
 }
 
-fn connect(host: &str, port: u16) -> io::Result<TcpStream> {
+/// What to connect to for a requested `host`: its address from the session's own DNS servers when it has any. When they give
+/// none, the proxy may still resolve the name; a direct connection fails instead of falling back to the system's DNS (None).
+fn target_host(proxy: &Proxy, host: String) -> Option<String> {
+    let local = host == "localhost" || host.ends_with(".localhost");
+    if proxy.kind == ProxyKind::Tor || proxy.dns.trim().is_empty() || local || host.parse::<IpAddr>().is_ok() {
+        return Some(host);
+    }
+    dns_resolve(proxy, &host).or_else(|| (proxy.kind != ProxyKind::Direct).then_some(host))
+}
+
+fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let addr = (host, port).to_socket_addrs()?.next().ok_or_else(|| io::Error::other("no address"))?;
-    let s = TcpStream::connect_timeout(&addr, Duration::from_secs(CHECK_TIMEOUT_SECS))?;
-    s.set_read_timeout(Some(Duration::from_secs(CHECK_TIMEOUT_SECS)))?;
+    let s = TcpStream::connect_timeout(&addr, timeout)?;
+    s.set_read_timeout(Some(timeout))?;
     Ok(s)
 }
 
-fn upstream(proxy: &Proxy, host: &str, port: u16) -> io::Result<TcpStream> {
+fn upstream(proxy: &Proxy, host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let (ph, pp) = proxy.endpoint();
     let s = match proxy.kind {
-        ProxyKind::Direct => connect(host, port)?,
+        ProxyKind::Direct => connect(host, port, timeout)?,
         ProxyKind::Http => {
-            let mut s = connect(&ph, pp)?;
+            let mut s = connect(&ph, pp, timeout)?;
             // An IPv6 literal (AAAA answer) needs brackets in the authority.
             let host = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
             let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
@@ -222,7 +230,7 @@ fn upstream(proxy: &Proxy, host: &str, port: u16) -> io::Result<TcpStream> {
             s
         }
         ProxyKind::Socks5 | ProxyKind::Tor | ProxyKind::Localhost | ProxyKind::Ssh => {
-            let mut s = connect(&ph, pp)?;
+            let mut s = connect(&ph, pp, timeout)?;
             let auth = !proxy.login.is_empty();
             s.write_all(if auth { &[5, 2, 0, 2] } else { &[5, 1, 0] })?;
             let mut m = [0u8; 2];
@@ -370,13 +378,15 @@ pub fn open_ssh(p: &Proxy) -> Result<SshTunnel, String> {
     out
 }
 
-/// The first A record for `name` (AAAA only when there is none) from the first of `servers` (`;`, `,` or space
-/// separated) that answers. A server is a UDP resolver address or an `https://` DoH endpoint (RFC 8484 GET).
-pub fn dns_resolve(servers: &str, name: &str) -> Option<String> {
-    let servers: Vec<&str> = servers.split([';', ',', ' ']).map(str::trim).filter(|s| !s.is_empty()).collect();
-    [1u16, 28].into_iter().find_map(|qtype| {
-        let q = dns_query(name, qtype)?;
-        servers.iter().find_map(|srv| parse_ip(&dns_ask(srv, &q)?, qtype))
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The first A record for `name` (AAAA only when there is none) from the first of the session's DNS servers (`;`, `,` or space
+/// separated) that has one. A server is a resolver address or an `https://` DoH endpoint (RFC 8484 GET).
+fn dns_resolve(proxy: &Proxy, name: &str) -> Option<String> {
+    let (a, aaaa) = (dns_query(name, 1)?, dns_query(name, 28)?);
+    proxy.dns.split([';', ',', ' ']).map(str::trim).filter(|s| !s.is_empty()).find_map(|srv| {
+        let r = dns_ask(proxy, srv, &a)?;
+        parse_ip(&r, 1).or_else(|| parse_ip(&dns_ask(proxy, srv, &aaaa)?, 28))
     })
 }
 
@@ -395,12 +405,27 @@ fn dns_query(name: &str, qtype: u16) -> Option<Vec<u8>> {
     Some(q)
 }
 
-fn dns_ask(srv: &str, q: &[u8]) -> Option<Vec<u8>> {
+/// Asks through the session's proxy, so the DNS server sees the proxy's address and not this computer's.
+fn dns_ask(proxy: &Proxy, srv: &str, q: &[u8]) -> Option<Vec<u8>> {
     if srv.starts_with("https://") {
         let url = format!("{srv}{}dns={}", if srv.contains('?') { '&' } else { '?' }, base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(q));
         let mut buf = Vec::new();
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(5)).build();
-        agent.get(&url).set("accept", "application/dns-message").call().ok()?.into_reader().take(65535).read_to_end(&mut buf).ok()?;
+        let mut b = ureq::AgentBuilder::new().timeout(DNS_TIMEOUT);
+        if let Some(p) = proxy.url() {
+            b = b.proxy(ureq::Proxy::new(p).ok()?);
+        }
+        b.build().get(&url).set("accept", "application/dns-message").call().ok()?.into_reader().take(65535).read_to_end(&mut buf).ok()?;
+        return Some(buf);
+    }
+    if proxy.kind != ProxyKind::Direct {
+        // Proxies carry TCP only: the same query, with its length in front (RFC 1035, 4.2.2).
+        let mut s = upstream(proxy, srv, 53, DNS_TIMEOUT).ok()?;
+        s.set_read_timeout(Some(DNS_TIMEOUT)).ok()?;
+        s.write_all(&[&(q.len() as u16).to_be_bytes(), q].concat()).ok()?;
+        let mut len = [0u8; 2];
+        s.read_exact(&mut len).ok()?;
+        let mut buf = vec![0u8; u16::from_be_bytes(len) as usize];
+        s.read_exact(&mut buf).ok()?;
         return Some(buf);
     }
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
@@ -451,6 +476,64 @@ fn parse_ip(b: &[u8], qtype: u16) -> Option<String> {
 
 #[cfg(test)]
 mod dns_tests {
+    use super::*;
+
+    /// A SOCKS5 proxy that reports where it was asked to connect and answers one DNS query there with `answer` (None: refuses).
+    fn fake_proxy(answer: Option<Vec<u8>>) -> (Proxy, std::sync::mpsc::Receiver<(String, u16)>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut hello = [0u8; 3];
+                c.read_exact(&mut hello).unwrap();
+                c.write_all(&[5, 0]).unwrap();
+                let mut head = [0u8; 5];
+                c.read_exact(&mut head).unwrap();
+                let mut rest = vec![0u8; head[4] as usize + 2];
+                c.read_exact(&mut rest).unwrap();
+                let (host, port) = rest.split_at(head[4] as usize);
+                tx.send((String::from_utf8(host.to_vec()).unwrap(), u16::from_be_bytes([port[0], port[1]]))).unwrap();
+                let Some(a) = &answer else {
+                    c.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                    continue;
+                };
+                c.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                let mut len = [0u8; 2];
+                c.read_exact(&mut len).unwrap();
+                c.read_exact(&mut vec![0u8; u16::from_be_bytes(len) as usize]).unwrap();
+                c.write_all(&(a.len() as u16).to_be_bytes()).unwrap();
+                c.write_all(a).unwrap();
+            }
+        });
+        (Proxy { kind: ProxyKind::Socks5, host: "127.0.0.1".into(), port, dns: "9.9.9.9".into(), ..Default::default() }, rx)
+    }
+
+    #[test]
+    fn custom_dns_is_asked_through_the_proxy() {
+        let (p, asked) = fake_proxy(Some(reply(1, &[&[0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]])));
+        assert_eq!(target_host(&p, "example.com".into()).as_deref(), Some("93.184.216.34"));
+        assert_eq!(asked.try_recv().unwrap(), ("9.9.9.9".to_string(), 53));
+
+        let (mut p, asked) = fake_proxy(None);
+        assert_eq!(target_host(&p, "example.com".into()).as_deref(), Some("example.com"), "the proxy resolves it instead");
+        assert_eq!(asked.try_recv().unwrap(), ("9.9.9.9".to_string(), 53));
+        p.dns = "https://dns.example/dns-query".into();
+        assert_eq!(target_host(&p, "example.com".into()).as_deref(), Some("example.com"));
+        assert_eq!(asked.try_recv().unwrap(), ("dns.example".to_string(), 443), "DoH goes through the proxy too, its name unresolved");
+    }
+
+    #[test]
+    fn direct_never_falls_back_to_system_dns() {
+        let mut p = Proxy { dns: "no..server".into(), ..Default::default() };
+        assert_eq!(target_host(&p, "example.com".into()), None);
+        for same in ["localhost", "app.localhost", "10.0.0.1", "::1"] {
+            assert_eq!(target_host(&p, same.into()).as_deref(), Some(same), "needs no lookup");
+        }
+        p.dns.clear();
+        assert_eq!(target_host(&p, "example.com".into()).as_deref(), Some("example.com"));
+    }
+
     fn reply(qtype: u8, answers: &[&[u8]]) -> Vec<u8> {
         let mut r = vec![0, 0, 0x81, 0x80, 0, 1, 0, answers.len() as u8, 0, 0, 0, 0, 7];
         r.extend_from_slice(b"example\x03com\x00");

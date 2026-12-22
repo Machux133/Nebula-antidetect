@@ -42,16 +42,27 @@ impl Running {
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+    /// Asks the browser to close and waits for it, so it can write its cookies and storage; blocks, so not for the UI thread.
     pub fn stop(&mut self) {
         let _ = cdp::call(&self.conn, None, "Browser.close", json!({}));
-        for _ in 0..20 {
-            if !self.alive() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if !wait_exit(&mut self.child, Duration::from_secs(15)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+}
+
+/// True when `child` ended by itself within `limit`.
+fn wait_exit(child: &mut Child, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -510,6 +521,16 @@ pub fn export_cookies(conn: &Conn) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_exit_is_waited_for() {
+        let slow = || Command::new("ping").args(["-n", "4", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap(); // about 3 s
+        let mut c = slow();
+        assert!(!wait_exit(&mut c, Duration::from_millis(200)), "still running");
+        assert!(wait_exit(&mut c, Duration::from_secs(15)));
+        assert!(c.wait().unwrap().success(), "ended by itself, not killed");
+    }
 
     #[test]
     fn keyboard_and_media_keys() {

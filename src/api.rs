@@ -53,6 +53,11 @@ fn parse(raw: &[u8]) -> Option<(String, String, Vec<(String, String)>, Vec<u8>)>
     Some((m, p, headers, raw[end + 4..].to_vec()))
 }
 
+/// Exactly this computer, with or without a port: `127.0.0.1.evil.example` is someone else's name.
+fn local_host(v: &str) -> bool {
+    matches!(v.split_once(':').map_or(v, |(h, _)| h), "127.0.0.1" | "localhost")
+}
+
 fn handle(mut c: TcpStream, forward: &dyn Fn(Req)) -> std::io::Result<()> {
     c.set_read_timeout(Some(Duration::from_secs(10)))?;
     let mut raw = Vec::new();
@@ -70,8 +75,7 @@ fn handle(mut c: TcpStream, forward: &dyn Fn(Req)) -> std::io::Result<()> {
     let h = |k: &str| headers.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     // A web page must not drive this API: browsers always send Origin on cross-origin requests, and a
     // rebinding attack arrives with a foreign Host.
-    let host_ok = h("host").is_some_and(|v| v.starts_with("127.0.0.1") || v.starts_with("localhost"));
-    if h("origin").is_some() || !host_ok {
+    if h("origin").is_some() || !h("host").is_some_and(local_host) {
         return respond(&mut c, 403, &json!({"error": "forbidden"}));
     }
     let want: usize = h("content-length").and_then(|v| v.parse().ok()).unwrap_or(0).min(1 << 20);
@@ -94,6 +98,16 @@ fn handle(mut c: TcpStream, forward: &dyn Fn(Req)) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_local_host_names() {
+        for ok in ["127.0.0.1", "127.0.0.1:40080", "localhost", "localhost:40080"] {
+            assert!(super::local_host(ok), "{ok}");
+        }
+        for bad in ["127.0.0.1.evil.example", "127.0.0.1.evil.example:40080", "localhost.evil.example", "evil.example:40080", ""] {
+            assert!(!super::local_host(bad), "{bad}");
+        }
+    }
+
     #[test]
     fn parses_request() {
         let (m, p, h, b) = super::parse(b"POST /sessions/start HTTP/1.1\r\nHost: 127.0.0.1:1\r\nContent-Length: 2\r\n\r\n{}").unwrap();
