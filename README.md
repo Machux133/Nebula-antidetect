@@ -81,8 +81,8 @@ oraz **śladów ingerencji**. Główne mechanizmy:
 - Przełącznik „WebGPU Hidden” został usunięty: schowanie `navigator.gpu` zostawiałoby dziesiątki globalnych `GPU*`, a prawdziwy Chrome 158 ma WebGPU. Pole `hide_webgpu` w pliku sesji jest ignorowane.
 - WebRTC „Off”, „Fake” i „N/A” blokują teraz kandydatów ICE polityką `disable_non_proxied_udp` zamiast kasować `RTCPeerConnection` z `window`.
 
-**Szum (`0007`) usuwa najprostsze „tells”, ale nie jest sprawdzony.**
-- Logika pikseli/audio/glifów przeszła tylko samotest w Pythonie (`chromium/tests/noise_selftest.py`), nie kod C++ w przeglądarce.
+**Szum (`0007`) usuwa najprostsze „tells”, ale jest sprawdzony tylko częściowo.**
+- Logika pikseli/audio/glifów przeszła samotest w Pythonie (`chromium/tests/noise_selftest.py`), a w przeglądarce `probe` i `extra.html` (wyniki wyżej); nie porównano jej z prawdziwymi maszynami.
 - Jednolite obszary, przezroczystość i twarde krawędzie czytają się bez zmian; zmieniane są tylko piksele gradientów/krawędzi antyaliasingu. Cienkie linie osiowe i tekst LCD nie dostają szumu.
 - Prostokąty układu nie są ruszane. Szum idzie przez szerokości glifów (≤1/128 px), co jest wiarygodne, ale niezmierzone na prawdziwych maszynach.
 - Piksele z alfą <255 mogą się różnić między `getImageData` a `readPixels`. Częściowe `readPixels` nie zgadza się z `toDataURL`. `ScriptProcessor` i `AudioWorklet` bez szumu.
@@ -102,7 +102,6 @@ oraz **śladów ingerencji**. Główne mechanizmy:
   Wszystkie sesje podają brand „Google Chrome”; UA „Edg/” nie jest już generowane, bo inne przeglądarki nie są obsługiwane.
 - Wersja 158 jest przypięta. Jest skrypt `port-patches.ps1` do sprawdzania łatek na nowym tagu, ale nie ma automatycznej aktualizacji, a skrypt nie wykryje błędów kompilacji po zmianie API.
 - Sterowanie przeglądarką idzie domyślnie przez **prywatny potok** (`--remote-debugging-pipe`): żaden port nie nasłuchuje i żaden inny proces nie może się podłączyć (zmierzone: 14 procesów przeglądarki, zero nasłuchujących portów TCP). Port debugowania otwiera się tylko, gdy lokalne API dostaje `debug_port` (zewnętrzna automatyzacja). `--headless=new` ma własne różnice.
-- Natywne łatki nie były kompilowane; nie wiemy, czy zachowują się poprawnie we wszystkich frameach i workerach.
 
 **Build: pomysły do przemyślenia (nic z tego nie jest zrobione ani sprawdzone w buildzie 158).**
 - *Widevine:* zrobione, patrz sekcja „Widevine” poniżej.
@@ -114,8 +113,7 @@ oraz **śladów ingerencji**. Główne mechanizmy:
 
 ## Co trzeba zrobić, żeby „anti-detect” miało sens
 
-Stan: punkty 1, 2, 4 i 9 mają pierwszą wersję, punkt 3 jest częściowy (wersja przypięta; Widevine jest), punkt 2 jest zrobiony (rozszerzenie usunięte). Kod jest zbudowany i przetestowany na własnym Chromium (wyniki wyżej), ale **nie na stronach produkcyjnych ani narzędziach typu CreepJS/Pixelscan**. Punkty 5–8 niezaczęte.
-Pierwszy krok to zbudować Chromium i uruchomić `probe` oraz publiczne strony diagnostyczne; do tego czasu nie wiadomo, które z założeń działają.
+Stan: punkty 1, 2, 4 i 9 mają pierwszą wersję, punkt 3 jest częściowy (wersja przypięta; Widevine jest), punkt 2 jest zrobiony (rozszerzenie usunięte). Kod jest zbudowany i przetestowany na własnym Chromium oraz na publicznych stronach diagnostycznych (wyniki w „Automatyczne pomiary” i „Testy na publicznych stronach”), ale nie na stronach produkcyjnych.
 
 Kolejność wg opłacalności:
 
@@ -152,13 +150,13 @@ Są już: pulpity, tagi, przypinanie, kosz, klonowanie, dziennik akcji, warm-up,
 - Filtry: system/konfiguracja, kraj proxy, status, „tylko uruchomione” (przez kogokolwiek / przeze mnie); sortowanie wg łącznego czasu pracy już jest, brak statusów (np. „New”, „Warmed” jako filtrowalnych).
 - Akcje zbiorcze na zaznaczonych sesjach (eksport cookies do osobnych plików z datą, „All Actions”), Cookies Manager z podglądem cookies sesji, „Clear data” (jest „remove data”).
 - Wysyłanie sesji do innego użytkownika, wysyłka do Nooklz, przenoszenie między pulpitami z okna wyboru (tu: `MoveTo`).
-- Przedłużanie wygasłych cookies jest; brak wklejania cookies tekstem w oknie importu.
+- Brak przedłużania wygasłych cookies i wklejania cookies tekstem w oknie importu.
 
 **Połączenie i proxy**
 - Typy: Free Proxy (wbudowana pula), Sphere Proxy (rezydencyjne, płatne za ruch), Shadowsocks. Są: Direct, HTTP, SOCKS5, Tor oraz **SSH** (tunel przez systemowy klient `ssh`, hasło przez tymczasowy `SSH_ASKPASS`; nie testowane z prawdziwym serwerem) i **Localhost** (sam port, SOCKS5/HTTP wykrywany automatycznie; brak zakresów portów w presetach).
 - „Live mode” dla proxy rotowanych czasowo: WebRTC, języki, geo i strefa dopasowują się do nowego IP w trakcie sesji.
 - WebRTC: jest 5 trybów, ale Fake i N/A nie podmieniają adresów w kandydatach (to wymagałoby łatki natywnej), tylko blokują wycieki; Off blokuje kandydatów ICE (nie kasuje `RTCPeerConnection`). HTTP nie proxuje WebRTC.
-- DNS: jest własny serwer (`1.1.1.1;8.8.8.8` przez UDP albo `https://dns.google/dns-query` jako DoH, RFC 8484 GET) rozwiązywany w lokalnym przekaźniku, także dla Direct. Najpierw rekord A, AAAA tylko gdy brak A. Nazwa serwera DoH jest rozwiązywana systemowym DNS, a wynik AAAA przez proxy HTTP nie jest ujmowany w nawiasy (brak testu na żywym serwerze).
+- DNS: jest własny serwer (`1.1.1.1;8.8.8.8` przez UDP albo `https://dns.google/dns-query` jako DoH, RFC 8484 GET) rozwiązywany w lokalnym przekaźniku, także dla Direct. Najpierw rekord A, AAAA tylko gdy brak A. Przy proxy zapytania idą **przez proxy** (zwykły serwer przez TCP na port 53, DoH przez HTTPS), więc serwer DNS nie widzi adresu tego komputera; gdy się nie powiedzie (np. proxy blokuje port 53), nazwę rozwiązuje proxy, a każde połączenie czeka na to do ok. 5 s na serwer. Przy Direct nie ma powrotu do systemowego DNS: połączenie się nie udaje (wyjątek: `localhost`), tylko nazwę samego serwera DoH rozwiązuje system. Tor pomija własny DNS.
 - Dostęp do sieci lokalnej ze stron publicznych (Local Network Access): nie dodano żadnej flagi `--enable-features`. W Chromium 158 `LocalNetworkAccessChecks`, `...WebSockets` i `...WebTransport` są już domyślnie włączone (services/network/public/cpp/features.cc), więc fetch do 127.0.0.1/192.168.x.x pyta o zgodę jak w stabilnym Chrome. `LocalNetworkAccessChecksWebRTC` jest domyślnie wyłączone w Chrome, więc go nie włączamy (odcisk różniłby się od prawdziwego Chrome). Blokada portów `wsblock=` zostaje.
 - Accept-Language: `--accept-lang=pl-PL,pl` Chromium zamienia sam na `pl-PL,pl;q=0.9`, a `navigator.languages` to ta sama lista; zgodne z Chrome (test `languages_match_chrome_list`).
 - Przełącznik Geo/Auto: ręczne ustawienie języków, geolokalizacji i strefy czasu (tu: `geo_from_proxy`, ręczny język/strefa, pozycja `navigator.geolocation` tylko przez API `geo`); geo z bazy MaxMind GeoIP.
@@ -239,7 +237,7 @@ Na tym tagu Chromium (158.0.8127.43) domyślnie włączone są trzy funkcje, kt�
 ## Znane problemy buildu i testów
 
 - **Piaskownica (rozwiązane):** Chromium z własnego folderu padał z `Sandbox cannot access executable … (0x5)`, bo proces sieciowy działa w AppContainer, który musi mieć prawo odczytu dla „ALL APPLICATION PACKAGES” (i grupy LPAC) na `chrome.exe` i plikach obok. Chrome z `Program Files` ma to z instalatora, nasz folder nie, a `build.ps1` odtwarza `dist` przy każdym pakowaniu. Menedżer nadaje to prawo przy pierwszym uruchomieniu dołączonego Chromium (`browser::ensure_appcontainer_access`, `icacls`, bez administratora, znacznik `.appcontainer-acl`; dotyczy tylko folderu z plikiem `VERSION`). Jeśli uruchamiasz `chrome.exe` ręcznie z folderu buildu, wykonaj: `icacls <folder> /grant "*S-1-15-2-1:(OI)(CI)(RX)" "*S-1-15-2-2:(OI)(CI)(RX)" /T /C /Q`. Testy `probe` przechodzą z włączoną piaskownicą.
-- **DO ZROBIENIA przed wydaniem: wyłączyć `DCHECK`.** Build ma `DCHECK_ALWAYS_ON=1` (domyślne dla `is_official_build=false`), więc każda wewnętrzna asercja Chromium zabija proces. Zmierzone na tym komputerze względem Edge 158: `JSON.stringify` 6–9× wolniejsze, sortowanie i pętle 1,5–3×, `chrome.dll` 449 vs 368 MB; trafiły się też dwie niepotrzebne awarie (`WorkerWatcher`, `DCHECK(false)` w piaskownicy). Głębokość rekurencji JS jest taka sama (12377 vs 12404), więc nie jest to wektor wykrycia. Kroki: `dcheck_always_on = false` w `args.gn` w `build.ps1`, pełna przebudowa (kilka godzin), powtórzyć `probe` i `extra*.html`. Warto zostawić osobny katalog `out` z `DCHECK` do rozwijania łatek (wyłapał realny błąd w 0007). Nie wiadomo, ile różnicy szybkości to `DCHECK`, a ile brak PGO/LTO (`is_official_build=false`).
+- **DO ZROBIENIA przed wydaniem: przebudować bez `DCHECK`.** `build.ps1` ma już `dcheck_always_on = false`, ale obecna paczka powstała wcześniej, z `DCHECK_ALWAYS_ON=1` (domyślne dla `is_official_build=false`), więc każda wewnętrzna asercja Chromium zabija proces. Zmierzone na tym komputerze względem Edge 158: `JSON.stringify` 6–9× wolniejsze, sortowanie i pętle 1,5–3×, `chrome.dll` 449 vs 368 MB; trafiły się też dwie niepotrzebne awarie (`WorkerWatcher`, `DCHECK(false)` w piaskownicy). Głębokość rekurencji JS jest taka sama (12377 vs 12404), więc nie jest to wektor wykrycia. Kroki: pełna przebudowa (kilka godzin), powtórzyć `probe` i `extra*.html`. Warto zostawić osobny katalog `out` z `DCHECK` do rozwijania łatek (wyłapał realny błąd w 0007). Nie wiadomo, ile różnicy szybkości to `DCHECK`, a ile brak PGO/LTO (`is_official_build=false`).
 - `x.fonts` dla Maca zostaje ostrzeżeniem, dopóki host nie ma fontów Maca (filtr tylko ukrywa).
 - Profile WebGL w `chromium/gl_profiles.json` są oszacowane, a liczba rozszerzeń nie przekracza tego, co ma prawdziwy GPU hosta.
 - Oszacowane profile WebGL są od 2026-11-25 sprawdzane z danymi z prawdziwych przeglądarek: `chromium/web3dsurvey_webgl.csv` (web3dsurvey.com, odsetek przeglądarek z każdym rozszerzeniem na Mac/Windows/Linux) i `python -I chromium/tests/check_gl_profiles.py` (profil nie może mieć rozszerzenia, które ma <5 % przeglądarek jego systemu, ani pomijać takiego, które ma >95 %). Poprawione dzięki temu: Mac miał `OVR_multiview2` (0,76 % Maców) i nie miał `EXT_clip_control` (96 %); oszacowane Windows i Linux miały `WEBGL_render_shared_exponent` (0,03 % Windows), Windows nie miał `EXT_clip_control` (98,9 %); Iris Xe miał `MAX_SAMPLES` 4 (98 % Windows ma ≥8). Publicznych zrzutów pełnych tabel per GPU nadal nie ma, więc dokładne liczby (limity, precyzja) zostają oszacowane. Ankieta liczy wszystkie przeglądarki (na Macu także Safari), więc dla parametrów liczbowych to tylko granice.
@@ -262,6 +260,8 @@ Niesprawdzone: wyszukiwanie na prawdziwych Google/Bing/DuckDuckGo (selektory pol
 
 ## Układ repo
 
+- `.github/workflows/test.yml` testy menedżera i skryptów Pythona przy każdym pushu (bez Chromium)
+- `store.json` w `%APPDATA%\NebulaSessions`: hasła proxy, linki zmiany IP, lista proxy i klucz IPQS są szyfrowane dla konta Windows (DPAPI, `src/secret.rs`); po przeniesieniu pliku na inne konto trzeba je wpisać ponownie, a starsza wersja programu ich nie odczyta
 - `src/` menedżer (`browser.rs` startuje Chromium i buduje `--nebula-fp`, `devices.rs` szablony urządzeń, `ui/`)
 - `chromium/patches/` łatki na Chromium 158.0.8127.43
 - `build.ps1` pobranie źródeł, łatki, build, pakowanie do `dist/`

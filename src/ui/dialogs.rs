@@ -274,7 +274,7 @@ impl App {
                         if ui.add_enabled(stopped, egui::Button::new(label)).clicked() {
                             restore = Some(*b);
                         }
-                        if ui.button("Delete").clicked() {
+                        if ui.add_enabled(stopped, egui::Button::new("Delete")).clicked() {
                             del = Some(*b);
                         }
                     });
@@ -282,21 +282,11 @@ impl App {
             });
             let mut refresh = false;
             if make {
-                match crate::backup::create(&id) {
-                    Ok(_) => self.log(&id, "Backup created"),
-                    Err(e) => self.toast(e),
-                }
-                refresh = true;
+                self.back_up(ctx, &id, None); // the list is read again when it is done
             }
             if let Some(b) = restore {
                 if self.backup_confirm == Some(b) {
-                    match crate::backup::restore(&id, b) {
-                        Ok(()) => {
-                            self.log(&id, "Restored from backup");
-                            self.toast("Restored from backup");
-                        }
-                        Err(e) => self.toast(e),
-                    }
+                    self.restore_backup(ctx, &id, b, None);
                     self.backup_confirm = None;
                 } else {
                     self.backup_confirm = Some(b);

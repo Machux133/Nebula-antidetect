@@ -22,9 +22,9 @@ const appdata = mkdtempSync(join(tmpdir(), 'api-'));
 mkdirSync(join(appdata, 'NebulaSessions'));
 writeFileSync(join(appdata, 'NebulaSessions', 'store.json'), JSON.stringify({ settings: { api_port: 40080 } }));
 const p = spawn(exe, [], { stdio: 'ignore', env: { ...process.env, APPDATA: appdata } });
-const call = (method, path, body) => new Promise((resolve, reject) => {
+const call = (method, path, body, host = '127.0.0.1:40080') => new Promise((resolve, reject) => {
   const data = body === undefined ? '' : JSON.stringify(body);
-  const req = request({ host: '127.0.0.1', port: 40080, method, path, headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
+  const req = request({ host: '127.0.0.1', port: 40080, method, path, headers: { host, 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } }, (res) => {
     let t = ''; res.on('data', (d) => (t += d)); res.on('end', () => { let j; try { j = JSON.parse(t); } catch { j = t; } resolve([res.statusCode, j]); });
   });
   req.on('error', reject); req.end(data);
@@ -34,8 +34,11 @@ const check = (name, pass, detail) => { ok &&= pass; console.log(`${pass ? 'PASS
 for (let i = 0; i < 40; i++) { try { await call('GET', '/sessions'); break; } catch { await sleep(500); } }
 
 try {
+  let [c, r] = await call('GET', '/sessions', undefined, '127.0.0.1.evil.example:40080');
+  check('a foreign Host (DNS rebinding) is 403', c === 403, [c, r]);
+
   // sessions: create, list, info, rename
-  let [c, r] = await call('POST', '/sessions/create_quick', { count: 2 });
+  [c, r] = await call('POST', '/sessions/create_quick', { count: 2 });
   check('create_quick count=2 returns an array', c === 200 && Array.isArray(r) && r.length === 2 && r[0].uuid && r[0].name, [c, r]);
   const [a, b] = r.map((x) => x.uuid);
   [c, r] = await call('GET', '/sessions', { proxy_info: true });
@@ -72,8 +75,8 @@ try {
   check('proxy shows in the list', sa.name === 'Alpha' && sa.proxy.protocol === 'socks5' && sa.proxy.ip === '10.1.2.3' && sa.proxy.port === 1080, sa);
   [c, r] = await call('POST', '/sessions/geo', { uuid: a, timezone: 'Europe/Berlin', language: 'de,en-US;q=0.9' });
   check('geo', c === 200, [c, r]);
-  [c, r] = await call('POST', '/sessions/geo', { uuid: a, latitude: 1, longitude: 2 });
-  check('geo latitude is refused (not modelled)', c === 400, [c, r]);
+  [c, r] = await call('POST', '/sessions/geo', { uuid: a, latitude: 1 });
+  check('geo latitude without longitude is 400', c === 400, [c, r]);
   [c, r] = await call('GET', `/sessions/${a}`);
   check('info reflects geo + noises', r.proxy.timezone === 'Europe/Berlin' && r.proxy.language === 'de' && r.proxy.connection.protocol === 'socks5', r);
   [c, r] = await call('POST', '/sessions/set_useragent', { uuid: a, useragent: 'Mozilla/5.0 TestAgent' });
@@ -98,6 +101,10 @@ try {
   // cookies
   [c, r] = await call('POST', '/sessions/import_cookies', { uuid: a, json: [{ domain: '.example.com', name: 'k', value: 'v', path: '/', secure: true, httpOnly: false, expirationDate: 4102444800 }] });
   check('import_cookies json (applied at next start)', c === 200 && r.imported === 1, [c, r]);
+  [c, r] = await call('POST', '/sessions/import_cookies', { uuid: a, json: Array.from({ length: 20000 }, (_, i) => ({ domain: '.example.com', name: `n${i}`, value: 'x'.repeat(100) })) });
+  check('import_cookies over 1 MB', c === 200 && r.imported === 20000, [c, r]);
+  const saved = readFileSync(join(appdata, 'NebulaSessions', 'store.json'), 'utf8');
+  check('the proxy password is encrypted on disk', !/"password": "p"/.test(saved) && /"password": "dpapi:/.test(saved));
   [c, r] = await call('POST', '/sessions/import_cookies', { uuid: a, file_path: 'C:/definitely/missing.json' });
   check('import_cookies missing file is 400', c === 400, [c, r]);
   [c, r] = await call('POST', '/sessions/export_cookies', { uuids: [a], folder_path: join(appdata, 'out') });
@@ -166,20 +173,19 @@ try {
     const w = r[0].uuid;
     [c, r] = await call('POST', '/sessions/start', { uuid: w, headless: true, debug_port: 9811, disable_images: true, chromium_args: '--mute-audio', referrer_values: [{ url: 'https://a.example', replace: 'https://b.example' }] });
     check('start returns the debug port and flags ignored referrer_values', c === 200 && r.debug_port === 9811 && r.ignored?.[0] === 'referrer_values', [c, r]);
-    await sleep(2500);
+    for (let i = 0; i < 20 && !(await v(9811)); i++) await sleep(250);
     check('the browser answers on that port', /Chrome/.test((await v(9811)) ?? ''), await v(9811));
     [c, r] = await call('GET', '/sessions');
     check('status is automationRunning', r.find((x) => x.uuid === w)?.status === 'automationRunning', r);
     [c, r] = await call('POST', '/sessions/import_cookies', { uuid: w, json: [{ domain: '.example.com', name: 'k', value: 'v', path: '/', secure: true, expirationDate: 4102444800 }] });
-    await sleep(1500);
+    check('import into a running browser is confirmed', c === 200 && r.applied === 'now', [c, r]);
     const out = join(appdata, 'cookies-out');
     [c, r] = await call('POST', '/sessions/export_cookies', { uuids: [w], folder_path: out });
     check('export_cookies writes a file', c === 200 && r[0]?.cookie_path && existsSync(r[0].cookie_path), [c, r]);
     if (c === 200 && r[0]?.cookie_path) check('exported file has the imported cookie', /"k"/.test(readFileSync(r[0].cookie_path, 'utf8')), r);
     [c, r] = await call('POST', '/sessions/force_stop', { uuid: w });
     check('force_stop', c === 200, [c, r]);
-    await sleep(1000);
-    check('the browser is gone', (await v(9811)) === null);
+    check('the browser is gone when stop answers', (await v(9811)) === null);
     [c, r] = await call('POST', '/sessions/backup', { uuid: w });
     check('backup of a used session', c === 200 && r.id > 0, [c, r]);
     const bid = r.id;
@@ -193,13 +199,23 @@ try {
     [c, r] = await call('GET', '/sessions/actionlog', { uuid: w, action_types: '18,19' });
     check('actionlog has the backup ids 18 and 19', r.actions.some((x) => x.action === 18) && r.actions.some((x) => x.action === 19), r.actions);
 
+    // start and stop at the same time: whatever the order, the session ends stopped
+    [[c, r]] = await Promise.all([call('POST', '/sessions/start', { uuid: w, headless: true }), sleep(30).then(() => call('POST', '/sessions/stop', { uuid: w }))]);
+    [c, r] = await call('GET', `/sessions/${w}`);
+    check('a stop during the start wins', r.status === 'stopped' && !r.busy, r);
+    [c, r] = await call('POST', '/sessions/run_one_time', { count: 3, headless: true });
+    const many = Object.keys(r);
+    [c, r] = await call('GET', '/sessions', { status: 'automationRunning' });
+    check('three browsers start in parallel', many.length === 3 && many.every((x) => r.some((y) => y.uuid === x)), r);
+    [c, r] = await call('POST', '/sessions/stop', { uuids: many });
+    check('and stop together', c === 200, [c, r]);
+
     [c, r] = await call('POST', '/sessions/run_one_time', { count: 1, headless: true });
     const ids = Object.keys(r);
     check('run_one_time returns {uuid: port}', c === 200 && ids.length === 1 && Number.isInteger(r[ids[0]]), [c, r]);
     await sleep(2500);
     check('one-time browser answers', /Chrome/.test((await v(r[ids[0]])) ?? ''));
     await call('POST', '/sessions/stop', { uuid: ids[0] });
-    await sleep(1000);
     [c, r] = await call('GET', '/sessions');
     check('one-time session is deleted after stop', !r.some((x) => x.uuid === ids[0]), r);
   }

@@ -16,6 +16,10 @@ use tungstenite::{Message, WebSocket};
 /// One connection per browser, shared by the threads that drive it (a call holds the lock only while it runs).
 pub type Conn = Arc<Mutex<Cdp>>;
 
+/// Held while a program is started: sessions start in parallel, and a pipe end made inheritable for one browser must not leak
+/// into another program, or its closing would go unnoticed.
+pub static SPAWN: Mutex<()> = Mutex::new(());
+
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub struct Cdp {

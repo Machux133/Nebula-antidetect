@@ -81,7 +81,9 @@ pub struct Proxy {
     pub host: String,
     pub port: u16,
     pub login: String,
+    #[serde(with = "crate::secret")]
     pub password: String,
+    #[serde(with = "crate::secret")]
     pub change_ip_url: String,
     /// Custom DNS servers (`1.1.1.1;8.8.8.8`); empty = whatever the proxy or system resolves.
     pub dns: String,
@@ -370,6 +372,8 @@ pub struct Session {
     pub tags: Vec<String>,
     pub pinned: bool,
     pub trashed: bool,
+    /// Made by the API's run_one_time: deleted when its browser ends, or at the next start if the manager did not see that.
+    pub one_time: bool,
     /// When it went to the trash (0 = unknown); trashed sessions are deleted 72 hours later, like the original.
     pub trashed_at: u64,
     pub warmed: bool,
@@ -446,10 +450,10 @@ pub fn regional_sites(country_code: &str) -> String {
 pub struct Settings {
     pub closed_ports: Vec<u16>,
     pub enable_ip_stats: bool,
+    #[serde(with = "crate::secret")]
     pub ipqs_key: String,
     pub warmup_accept_cookies: bool,
     pub warmup_urls: String,
-    pub prolongate_cookies: bool,
     /// Local API port; 0 = off.
     pub api_port: u16,
     /// Give sessions the Widevine CDM copied from the user's own Edge/Chrome (DRM video).
@@ -466,7 +470,6 @@ impl Default for Settings {
             ipqs_key: String::new(),
             warmup_accept_cookies: true,
             warmup_urls: DEFAULT_WARMUP_URLS.into(),
-            prolongate_cookies: true,
             api_port: 0,
             widevine: true,
             search_engine: "google".into(),
@@ -484,6 +487,7 @@ pub struct Store {
     pub banner_closed: bool,
     pub notifications: Vec<(u64, String)>,
     /// Proxy checker text, kept between runs.
+    #[serde(with = "crate::secret")]
     pub proxy_list: String,
     pub presets: Vec<UserPreset>,
     /// Name of the selected user preset; None = the built-in OS preset.
@@ -532,14 +536,32 @@ impl Store {
 }
 
 impl Store {
-    pub fn load() -> Store {
-        let mut s: Store = std::fs::read_to_string(data_dir().join("store.json"))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_else(Store::fresh);
+    /// The saved store and, when it was damaged, a message for the user. An error means the file is there but can be neither
+    /// read nor set aside: starting anyway would overwrite it.
+    pub fn load() -> Result<(Store, Option<String>), String> {
+        Store::load_from(&data_dir())
+    }
+
+    fn load_from(dir: &std::path::Path) -> Result<(Store, Option<String>), String> {
+        let file = dir.join("store.json");
+        let (mut s, warning) = match std::fs::read(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Store::fresh(), None),
+            Err(e) => return Err(format!("Could not read {}: {e}", file.display())),
+            Ok(b) => match serde_json::from_slice::<Store>(&b) {
+                Ok(s) => (s, None),
+                Err(e) => {
+                    let aside = dir.join(format!("store.damaged-{}.json", uuid::Uuid::new_v4()));
+                    std::fs::rename(&file, &aside).map_err(|r| format!("{} is damaged ({e}) and could not be set aside: {r}", file.display()))?;
+                    let w = format!("The session list could not be read ({e}). It was kept as {}; the browser profiles are untouched.", aside.display());
+                    let mut s = Store::fresh();
+                    s.notify(w.clone());
+                    (s, Some(w))
+                }
+            },
+        };
         s.ensure_desktop();
         s.purge_trash();
-        s
+        Ok((s, warning))
     }
 
     /// First start: one sample session, like the original's "Desktop preset 1".
@@ -556,10 +578,10 @@ impl Store {
         self.sessions.iter_mut().find(|s| s.uuid == uuid)
     }
 
-    /// Deletes sessions (and their profile folders) that have been in the trash for over 72 hours.
+    /// Deletes sessions (and their profile folders) that have been in the trash for over 72 hours, and left-over one-time ones.
     pub fn purge_trash(&mut self) {
         let limit = now().saturating_sub(72 * 3600);
-        let old: Vec<String> = self.sessions.iter().filter(|s| s.trashed && s.trashed_at > 0 && s.trashed_at < limit).map(|s| s.uuid.clone()).collect();
+        let old: Vec<String> = self.sessions.iter().filter(|s| s.one_time || s.trashed && s.trashed_at > 0 && s.trashed_at < limit).map(|s| s.uuid.clone()).collect();
         for id in &old {
             let _ = std::fs::remove_dir_all(profile_dir(id));
         }
@@ -629,11 +651,41 @@ mod trash_tests {
     }
 
     #[test]
+    fn damaged_store_is_kept_aside() {
+        let d = std::env::temp_dir().join(format!("nebula-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("store.json");
+        assert!(Store::load_from(&d).unwrap().1.is_none(), "a first start is not a damaged store");
+
+        let mut st = Store::fresh();
+        st.sessions[0].name = "mine".into();
+        let good = serde_json::to_string(&st).unwrap();
+        std::fs::write(&file, &good).unwrap();
+        let (s, w) = Store::load_from(&d).unwrap();
+        assert!(s.sessions[0].name == "mine" && w.is_none() && file.exists());
+
+        // One value this version does not know makes the whole file unreadable.
+        let bad = good.replacen("\"Direct\"", "\"Shadowsocks\"", 1);
+        assert_ne!(good, bad);
+        std::fs::write(&file, &bad).unwrap();
+        let (s, w) = Store::load_from(&d).unwrap();
+        assert!(w.is_some() && s.notifications.len() == 1);
+        assert!(!file.exists(), "the next save must not replace it");
+        let kept = std::fs::read_dir(&d).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("store.damaged-")).unwrap();
+        assert_eq!(std::fs::read_to_string(kept.path()).unwrap(), bad);
+
+        std::fs::create_dir(&file).unwrap(); // there, but not readable as a file
+        assert!(Store::load_from(&d).is_err(), "an unreadable store is not treated as a first start");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn only_old_trash_is_purged() {
         let mut st = Store::default();
         let t = now();
         let mk = |trashed, at| Session { uuid: uuid::Uuid::new_v4().to_string(), trashed, trashed_at: at, ..Default::default() };
         st.sessions = vec![mk(true, t - 73 * 3600), mk(true, t - 3600), mk(true, 0), mk(false, 0)];
+        st.sessions.push(Session { one_time: true, ..mk(false, 0) });
         st.purge_trash();
         assert_eq!(st.sessions.len(), 3);
     }

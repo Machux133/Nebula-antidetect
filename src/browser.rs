@@ -1,4 +1,4 @@
-//! Starting a Chromium-family browser for one session, the fingerprint extension,
+//! Starting a Chromium-family browser for one session
 //! and the DevTools-protocol cookie jobs (the warm-up is in warmup.rs).
 
 use crate::devices::{self, Os};
@@ -42,16 +42,27 @@ impl Running {
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
+    /// Asks the browser to close and waits for it, so it can write its cookies and storage; blocks, so not for the UI thread.
     pub fn stop(&mut self) {
         let _ = cdp::call(&self.conn, None, "Browser.close", json!({}));
-        for _ in 0..20 {
-            if !self.alive() {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
+        if !wait_exit(&mut self.child, Duration::from_secs(15)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    }
+}
+
+/// True when `child` ended by itself within `limit`.
+fn wait_exit(child: &mut Child, limit: Duration) -> bool {
+    let start = Instant::now();
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        if start.elapsed() > limit {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -356,11 +367,14 @@ fn ensure_appcontainer_access(_exe: &Path) {}
 
 pub fn launch(settings: &Settings, s: &Session, headless: bool, debug_port: Option<u16>, extra_args: &[String]) -> Result<Running, String> {
     let exe = find_browser().ok_or("Nebula Chromium not found: put the chromium folder built by build.ps1 beside nebula-sessions.exe.")?;
+    static PREPARE: std::sync::Mutex<()> = std::sync::Mutex::new(()); // sessions start in parallel; the first use copies and grants once
+    let prepare = PREPARE.lock();
     ensure_appcontainer_access(&exe);
     if settings.widevine {
         // Not fatal: without the CDM only DRM-protected video is missing.
         let _ = crate::widevine::prepare(&crate::model::data_dir().join("widevine"), &profile_dir(&s.uuid).join("data"));
     }
+    drop(prepare);
     crate::import::write_profile_prefs(&profile_dir(&s.uuid).join("data"), &s.misc);
     let major = browser_major(&exe).unwrap_or(140);
     let ua = devices::user_agent(&s.fp, major);
@@ -376,6 +390,7 @@ pub fn launch(settings: &Settings, s: &Session, headless: bool, debug_port: Opti
         _ => Some(start_relay(upstream).map_err(|e| format!("Could not start the proxy relay: {e}"))?),
     };
     // A debug port only for outside automation that asked for one; otherwise a private pipe (no listening port).
+    let _one = cdp::SPAWN.lock();
     let (debug, pipes) = match debug_port {
         Some(p) => (Debug::Port(p), None),
         None => match cdp::winpipe::create() {
@@ -510,6 +525,16 @@ pub fn export_cookies(conn: &Conn) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_slow_exit_is_waited_for() {
+        let slow = || Command::new("ping").args(["-n", "4", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap(); // about 3 s
+        let mut c = slow();
+        assert!(!wait_exit(&mut c, Duration::from_millis(200)), "still running");
+        assert!(wait_exit(&mut c, Duration::from_secs(15)));
+        assert!(c.wait().unwrap().success(), "ended by itself, not killed");
+    }
 
     #[test]
     fn keyboard_and_media_keys() {
