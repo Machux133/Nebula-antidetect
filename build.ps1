@@ -74,7 +74,7 @@ if (-not $SkipChromium) {
                 # In an existing checkout gclient would fetch every branch, which hangs on a --no-history one; it skips that for
                 # a commit it already has, so fetch the one tag here (about a minute).
                 Run git @("-C", "src", "fetch", "--depth", "1", "--no-tags", "origin", "+${rev}:$rev")
-                $rev = git -C src rev-parse --verify "$rev^{commit}"
+                $rev = git -C src rev-list -n 1 $rev   # no ^ here: depot_tools runs git through a batch file, which drops it
                 if ($LASTEXITCODE -ne 0) { throw "tag $Version is not in the checkout" }
             }
             Run gclient @("sync", "--revision", "src@$rev", "--no-history", "--nohooks", "-D", "--force", "--reset")
