@@ -15,7 +15,7 @@
     powershell -ExecutionPolicy Bypass -File build.ps1 -SkipChromium   # only the manager, reuse an existing Chromium build
 #>
 param(
-    [string]$Version = "158.0.8127.43",
+    [string]$Version = "159.0.8154.113",
     [string]$Work = "C:\nebula-chromium",   # keep it short: Chromium paths get long
     [switch]$SkipChromium
 )

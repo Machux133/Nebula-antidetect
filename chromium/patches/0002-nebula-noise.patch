@@ -1,5 +1,5 @@
 diff --git a/third_party/blink/renderer/core/dom/element.cc b/third_party/blink/renderer/core/dom/element.cc
-index 19f2e8b..2750d6c 100644
+index 96ffb8b..e5ff982 100644
 --- a/third_party/blink/renderer/core/dom/element.cc
 +++ b/third_party/blink/renderer/core/dom/element.cc
 @@ -36,6 +36,7 @@
@@ -10,7 +10,7 @@ index 19f2e8b..2750d6c 100644
  #include "third_party/blink/public/common/features.h"
  #include "third_party/blink/public/mojom/scroll/scroll_enums.mojom-blink.h"
  #include "third_party/blink/public/mojom/scroll/scroll_into_view_params.mojom-blink.h"
-@@ -3479,6 +3480,7 @@ DOMRectList* Element::getClientRects() {
+@@ -3517,6 +3518,7 @@ DOMRectList* Element::getClientRects() {
    for (auto& rect : rects) {
      GetDocument().AdjustRectForScrollAndAbsoluteZoom(rect,
                                                       *element_layout_object);
@@ -18,7 +18,7 @@ index 19f2e8b..2750d6c 100644
    }
    return MakeGarbageCollected<DOMRectList>(rects);
  }
-@@ -3569,7 +3571,8 @@ gfx::RectF Element::GetBoundingClientRectNoLifecycleUpdate() const {
+@@ -3607,7 +3609,8 @@ gfx::RectF Element::GetBoundingClientRectNoLifecycleUpdate() const {
  DOMRect* Element::GetBoundingClientRect() {
    GetDocument().UpdateStyleAndLayoutForNode(this,
                                              DocumentUpdateReason::kJavaScript);
@@ -29,18 +29,18 @@ index 19f2e8b..2750d6c 100644
  
  DOMRect* Element::GetBoundingClientRectForBinding() {
 diff --git a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
-index eaa71b9..7823196 100644
+index aa563c4..36debe4 100644
 --- a/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
 +++ b/third_party/blink/renderer/modules/canvas/canvas2d/base_rendering_context_2d.cc
-@@ -91,6 +91,7 @@
- #include "third_party/blink/renderer/platform/fonts/plain_text_painter.h"
- #include "third_party/blink/renderer/platform/fonts/simple_font_data.h"
- #include "third_party/blink/renderer/platform/geometry/path.h"
+@@ -118,6 +118,7 @@
+ #include "third_party/blink/renderer/platform/graphics/image.h"
+ #include "third_party/blink/renderer/platform/graphics/image_data_buffer.h"
+ #include "third_party/blink/renderer/platform/graphics/memory_managed_paint_canvas.h"
 +#include "third_party/blink/renderer/platform/graphics/nebula_noise.h"
- #include "third_party/blink/renderer/platform/graphics/bitmap_image.h"
- #include "third_party/blink/renderer/platform/graphics/blend_mode.h"
- #include "third_party/blink/renderer/platform/graphics/canvas_2d_resource_provider.h"
-@@ -935,6 +936,7 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
+ #include "third_party/blink/renderer/platform/graphics/paint/float_clip_rect.h"
+ #include "third_party/blink/renderer/platform/graphics/paint/paint_image.h"
+ #include "third_party/blink/renderer/platform/graphics/scoped_raster_timer.h"
+@@ -1517,6 +1518,7 @@ ImageData* BaseRenderingContext2D::getImageDataInternal(
            snapshot->PaintImageForCurrentFrame().GetSkImageInfo().bounds();
        DCHECK(!bounds.intersect(SkIRect::MakeXYWH(sx, sy, sw, sh)));
      }
@@ -49,7 +49,7 @@ index eaa71b9..7823196 100644
  
    return image_data;
 diff --git a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
-index baf8b32..1f81a03 100644
+index 3200c45..cc20873 100644
 --- a/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
 +++ b/third_party/blink/renderer/modules/webaudio/offline_audio_context.cc
 @@ -32,6 +32,7 @@
@@ -60,7 +60,7 @@ index baf8b32..1f81a03 100644
  #include "third_party/blink/renderer/bindings/core/v8/script_promise_resolver.h"
  #include "third_party/blink/renderer/bindings/modules/v8/v8_offline_audio_context_options.h"
  #include "third_party/blink/renderer/bindings/modules/v8/v8_union_audiocontextrendersizecategory_unsignedlong.h"
-@@ -578,6 +579,9 @@ void OfflineAudioContext::OnChunkRendered() {
+@@ -577,6 +578,9 @@ void OfflineAudioContext::OnChunkRendered() {
    Member<AudioBuffer> rendered_buffer = pending_render_targets_.front();
  
    CHECK(rendered_buffer);
@@ -71,19 +71,22 @@ index baf8b32..1f81a03 100644
    // can enqueue more chunks without starting a duplicate render.
    resolver->Resolve(rendered_buffer.Get());
 diff --git a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
-index 89f8fff..d960426 100644
+index 8f1c028..a687844 100644
 --- a/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
 +++ b/third_party/blink/renderer/platform/graphics/image_data_buffer.cc
-@@ -35,6 +35,8 @@
- #include "base/compiler_specific.h"
+@@ -36,9 +36,11 @@
  #include "base/logging.h"
  #include "base/memory/ptr_util.h"
+ #include "base/types/optional_util.h"
 +#include "third_party/blink/renderer/platform/graphics/nebula_noise.h"
-+#include "third_party/skia/include/core/SkBitmap.h"
  #include "third_party/blink/renderer/platform/image-encoders/image_encoder_utils.h"
  #include "third_party/blink/renderer/platform/wtf/text/base64.h"
  #include "third_party/blink/renderer/platform/wtf/text/strcat.h"
-@@ -45,6 +47,25 @@
++#include "third_party/skia/include/core/SkBitmap.h"
+ #include "third_party/skia/include/core/SkData.h"
+ #include "third_party/skia/include/core/SkImage.h"
+ #include "third_party/skia/include/core/SkSurface.h"
+@@ -47,6 +49,26 @@
  
  namespace blink {
  
@@ -92,6 +95,7 @@ index 89f8fff..d960426 100644
 +// Encodes a seeded-noise copy of |src| when canvas noise is on (the pixmap is const).
 +bool EncodeNoised(Vector<unsigned char>* out,
 +                  const SkPixmap& src,
++                  const skhdr::Metadata* hdr_metadata,
 +                  ImageEncodingMimeType mime_type,
 +                  double quality) {
 +  SkBitmap copy;
@@ -99,9 +103,9 @@ index 89f8fff..d960426 100644
 +  if (nebula_noise::CanvasOn() && copy.tryAllocPixels(src.info()) &&
 +      copy.peekPixels(&noised) && src.readPixels(noised)) {
 +    nebula_noise::NoisePixmap(noised);
-+    return ImageEncoder::Encode(out, noised, mime_type, quality);
++    return ImageEncoder::Encode(out, noised, hdr_metadata, mime_type, quality);
 +  }
-+  return ImageEncoder::Encode(out, src, mime_type, quality);
++  return ImageEncoder::Encode(out, src, hdr_metadata, mime_type, quality);
 +}
 +
 +}  // namespace
@@ -109,20 +113,26 @@ index 89f8fff..d960426 100644
  ImageDataBuffer::ImageDataBuffer(scoped_refptr<StaticBitmapImage> image) {
    if (!image)
      return;
-@@ -140,14 +161,14 @@ base::span<const uint8_t> ImageDataBuffer::PixelData() const {
- bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
-                                   const double& quality,
+@@ -151,9 +173,8 @@ bool ImageDataBuffer::EncodeImage(const ImageEncodingMimeType mime_type,
                                    Vector<unsigned char>* encoded_image) const {
--  return ImageEncoder::Encode(encoded_image, pixmap_, mime_type, quality);
-+  return EncodeNoised(encoded_image, pixmap_, mime_type, quality);
+   std::optional<skhdr::Metadata> hdr_metadata =
+       ImageEncoderUtils::ToSkHdrMetadata(hdr_metadata_);
+-  return ImageEncoder::Encode(encoded_image, pixmap_,
+-                              base::OptionalToPtr(hdr_metadata), mime_type,
+-                              quality);
++  return EncodeNoised(encoded_image, pixmap_,
++                      base::OptionalToPtr(hdr_metadata), mime_type, quality);
  }
  
  String ImageDataBuffer::ToDataURL(const ImageEncodingMimeType mime_type,
-                                   const double& quality) const {
-   DCHECK(is_valid_);
+@@ -162,8 +183,8 @@ String ImageDataBuffer::ToDataURL(const ImageEncodingMimeType mime_type,
    Vector<unsigned char> result;
--  if (!ImageEncoder::Encode(&result, pixmap_, mime_type, quality)) {
-+  if (!EncodeNoised(&result, pixmap_, mime_type, quality)) {
+   std::optional<skhdr::Metadata> hdr_metadata =
+       ImageEncoderUtils::ToSkHdrMetadata(hdr_metadata_);
+-  if (!ImageEncoder::Encode(&result, pixmap_, base::OptionalToPtr(hdr_metadata),
+-                            mime_type, quality)) {
++  if (!EncodeNoised(&result, pixmap_, base::OptionalToPtr(hdr_metadata),
++                    mime_type, quality)) {
      return "data:,";
    }
    return StrCat({"data:", ImageEncoderUtils::MimeTypeName(mime_type),

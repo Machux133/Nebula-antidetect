@@ -32,7 +32,7 @@ fn main() -> eframe::Result {
             s.fp.device = id.clone();
             s.fp.screen = devices::get(id).screens[0];
         }
-        let ua = devices::user_agent(&s.fp, 158);
+        let ua = devices::user_agent(&s.fp, browser::find_browser().and_then(|p| browser::browser_major(&p)).unwrap_or(159));
         let a = browser::build_args(&s, None, &browser::Debug::Port(0), &settings.closed_ports, &settings.search_engine, &ua, false).args;
         // The probe adds its own debugging port and profile; the session's would clash.
         let a: Vec<String> = a.into_iter().filter(|x| !x.starts_with("--remote-debugging-port=") && !x.starts_with("--remote-allow-origins=") && !x.starts_with("--user-data-dir=")).collect();

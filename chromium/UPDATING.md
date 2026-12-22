@@ -1,6 +1,6 @@
 # Updating Chromium (porting the patches)
 
-Patches in `patches/` are applied in name order on a clean checkout of one tag (default in `build.ps1`: `158.0.8127.43`). Upstream moves every ~4 weeks.
+Patches in `patches/` are applied in name order on a clean checkout of one tag (default in `build.ps1`: `159.0.8154.113`). Upstream moves every ~4 weeks.
 
 1. Pick the new stable tag (e.g. from https://chromiumdash.appspot.com/releases?platform=Windows).
 2. Check, without a checkout: `powershell -ExecutionPolicy Bypass -File chromium\port-patches.ps1 -Tag <tag>`

@@ -1,23 +1,25 @@
 diff --git a/third_party/blink/renderer/core/input/event_handler.cc b/third_party/blink/renderer/core/input/event_handler.cc
-index b87c4ea124..2b936422d8 100644
+index 168d248..16908f9 100644
 --- a/third_party/blink/renderer/core/input/event_handler.cc
 +++ b/third_party/blink/renderer/core/input/event_handler.cc
-@@ -32,11 +32,14 @@
- #include <utility>
- 
+@@ -34,6 +34,7 @@
  #include "base/check.h"
-+#include "base/nebula_fp.h"
  #include "base/debug/crash_logging.h"
  #include "base/debug/dump_without_crashing.h"
++#include "base/nebula_fp.h"
  #include "base/trace_event/trace_event.h"
  #include "build/build_config.h"
- #include "third_party/blink/public/common/input/web_input_event.h"
-+#include "third_party/icu/source/common/unicode/uchar.h"
-+#include "third_party/icu/source/common/unicode/uscript.h"
- #include "third_party/blink/public/common/input/web_mouse_wheel_event.h"
+ #include "third_party/blink/public/common/features.h"
+@@ -42,6 +43,8 @@
  #include "third_party/blink/public/mojom/frame/user_activation_notification_type.mojom-blink.h"
  #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom-blink.h"
-@@ -2505,6 +2508,33 @@ void EventHandler::UpdateDragStateAfterEditDragIfNeeded(
+ #include "third_party/blink/public/platform/task_type.h"
++#include "third_party/icu/source/common/unicode/uchar.h"
++#include "third_party/icu/source/common/unicode/uscript.h"
+ #include "third_party/blink/renderer/core/clipboard/data_transfer.h"
+ #include "third_party/blink/renderer/core/css/style_engine.h"
+ #include "third_party/blink/renderer/core/dom/document.h"
+@@ -2529,6 +2532,33 @@ void EventHandler::UpdateDragStateAfterEditDragIfNeeded(
      mouse_event_manager_->GetDragState().drag_src_ = root_editable_element;
  }
  
@@ -51,7 +53,7 @@ index b87c4ea124..2b936422d8 100644
  bool EventHandler::HandleTextInputEvent(const String& text,
                                          Event* underlying_event,
                                          TextEventInputType input_type) {
-@@ -2518,6 +2548,10 @@ bool EventHandler::HandleTextInputEvent(const String& text,
+@@ -2542,6 +2572,10 @@ bool EventHandler::HandleTextInputEvent(const String& text,
    if (!frame_)
      return false;
  
