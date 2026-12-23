@@ -82,7 +82,7 @@ index 83f427c..d3a0ae0 100644
    // We need to check the ReduceUserAgentMinorVersion feature flag for
    // Android WebView, which does not currently ship a reduced User-Agent.
 diff --git a/third_party/blink/renderer/core/frame/navigator_language.cc b/third_party/blink/renderer/core/frame/navigator_language.cc
-index 4bb64aa..69ba46d 100644
+index a333624..9d36f66 100644
 --- a/third_party/blink/renderer/core/frame/navigator_language.cc
 +++ b/third_party/blink/renderer/core/frame/navigator_language.cc
 @@ -4,6 +4,7 @@
@@ -90,10 +90,10 @@ index 4bb64aa..69ba46d 100644
  #include "third_party/blink/renderer/core/frame/navigator_language.h"
  
 +#include "base/nebula_fp.h"
- #include "services/network/public/cpp/features.h"
  #include "third_party/blink/renderer/core/probe/core_probes.h"
  #include "third_party/blink/renderer/platform/language.h"
-@@ -81,7 +82,11 @@ void NavigatorLanguage::EnsureUpdatedLanguage() {
+ #include "third_party/blink/renderer/platform/wtf/text/string_builder.h"
+@@ -76,7 +77,11 @@ void NavigatorLanguage::EnsureUpdatedLanguage() {
    }
  
    if (languages_dirty_) {
@@ -103,9 +103,9 @@ index 4bb64aa..69ba46d 100644
 +    languages_ = ParseAndSanitize(nebula_langs.empty()
 +                                      ? GetAcceptLanguages()
 +                                      : String::FromUTF8(nebula_langs));
-     // Reduce the Accept-Language if the feature flag ReduceAcceptLanguage is
-     // enabled.
-     if (base::FeatureList::IsEnabled(
+     languages_dirty_ = false;
+   }
+ }
 diff --git a/third_party/blink/renderer/core/frame/nebula_screen.h b/third_party/blink/renderer/core/frame/nebula_screen.h
 new file mode 100644
 index 0000000..888b42e

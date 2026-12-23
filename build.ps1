@@ -15,7 +15,7 @@
     powershell -ExecutionPolicy Bypass -File build.ps1 -SkipChromium   # only the manager, reuse an existing Chromium build
 #>
 param(
-    [string]$Version = "158.0.8127.43",
+    [string]$Version = "159.0.8154.113",
     [string]$Work = "C:\nebula-chromium",   # keep it short: Chromium paths get long
     [switch]$SkipChromium
 )
@@ -58,8 +58,26 @@ if (-not $SkipChromium) {
     try {
         $marker = Join-Path $Work ".synced-$Version"
         if (-not (Test-Path $marker)) {
+            # The sync puts Chromium's own files back to $Version, so nothing is patched any more: forget the register and the
+            # other versions' markers, and delete the files the patches create, which the sync leaves behind.
+            Remove-Item ".synced-*", ".patches-applied" -ErrorAction SilentlyContinue
+            foreach ($p in Get-ChildItem (Join-Path $App "chromium\patches") -Filter *.patch) {
+                $file = $null
+                foreach ($l in Get-Content $p.FullName) {
+                    if ($l -match '^diff --git a/(.+) b/') { $file = $Matches[1] }
+                    elseif ($l -match '^new file mode') { Remove-Item (Join-Path "src" $file) -ErrorAction SilentlyContinue }
+                }
+            }
             Set-Content -Encoding ascii .gclient 'solutions = [{"name": "src", "url": "https://chromium.googlesource.com/chromium/src.git", "managed": False, "custom_deps": {}, "custom_vars": {}}]'
-            Run gclient @("sync", "--revision", "src@refs/tags/$Version", "--no-history", "--nohooks", "-D", "--force", "--reset")
+            $rev = "refs/tags/$Version"
+            if (Test-Path "src\.git") {
+                # In an existing checkout gclient would fetch every branch, which hangs on a --no-history one; it skips that for
+                # a commit it already has, so fetch the one tag here (about a minute).
+                Run git @("-C", "src", "fetch", "--depth", "1", "--no-tags", "origin", "+${rev}:$rev")
+                $rev = git -C src rev-list -n 1 $rev   # no ^ here: depot_tools runs git through a batch file, which drops it
+                if ($LASTEXITCODE -ne 0) { throw "tag $Version is not in the checkout" }
+            }
+            Run gclient @("sync", "--revision", "src@$rev", "--no-history", "--nohooks", "-D", "--force", "--reset")
             Run gclient @("runhooks")
             Set-Content $marker $Version
         }

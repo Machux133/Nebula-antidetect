@@ -21,23 +21,24 @@ New-Item -ItemType Directory $Scratch | Out-Null
 Set-Location $Scratch
 git init -q; git config core.autocrlf false; git config user.email n@n; git config user.name nebula
 
-# Files to fetch = every file a patch modifies (files a patch creates do not exist upstream).
+# Files to fetch = every file a patch modifies, except those an earlier patch creates (they do not exist upstream).
+$created = @()
 $files = foreach ($p in $patches) {
     $cur = $null
     foreach ($l in Get-Content $p.FullName) {
         if ($l -match '^diff --git a/(.+) b/') { $cur = $Matches[1] }
-        elseif ($l -match '^new file mode') { $cur = $null }
+        elseif ($l -match '^new file mode') { $created += $cur; $cur = $null }
         elseif ($l -match '^--- a/' -and $cur) { $cur }
     }
 }
-$files = $files | Sort-Object -Unique
+$files = $files | Where-Object { $_ -notin $created } | Sort-Object -Unique
 $missing = @()
 foreach ($f in $files) {
     $url = "https://chromium.googlesource.com/chromium/src/+/refs/tags/$Tag/${f}?format=TEXT"
     $bytes = $null
     foreach ($try in 1..3) {
         try { $bytes = [Convert]::FromBase64String((Invoke-WebRequest $url -UseBasicParsing).Content); break }
-        catch { if ($try -eq 3) { Write-Host "MISSING $f ($($_.Exception.Message))" -ForegroundColor Red; $missing += $f } else { Start-Sleep 2 } }
+        catch { if ($try -eq 3) { Write-Host "MISSING $f ($($_.Exception.Message))" -ForegroundColor Red; $missing += $f } else { Start-Sleep (10 * $try) } }   # the server limits the request rate
     }
     if ($bytes) {
         $dst = Join-Path $Scratch $f
@@ -47,6 +48,7 @@ foreach ($f in $files) {
 }
 git add -A; git commit -q -m "chromium $Tag (touched files only)"
 
+$ErrorActionPreference = "Continue"   # git reports a patch that does not fit on stderr, which "Stop" turns into an abort
 $bad = 0
 foreach ($p in $patches) {
     git apply --check $p.FullName 2>$null
