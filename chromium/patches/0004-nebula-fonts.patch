@@ -14,7 +14,7 @@ index 07c2f08..508d7e9 100644
    }
  #endif
  
-+  if (creation_params.CreationType() == kCreateFontByFamily &&
++  if (creation_params.CreationType() == FontFaceCreationType::kFamily &&
 +      !nebula_fonts::Allows(
 +          creation_params.Family().Utf8(),
 +          alternate_font_name == AlternateFontName::kLocalUniqueFace)) {
