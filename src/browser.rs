@@ -158,6 +158,7 @@ pub fn build_args(s: &Session, relay_port: Option<u16>, debug: &Debug, closed_po
     // t13d1516h2_*. Measured against Edge 158 (tls.peet.ws): JA4, peetprint and the HTTP/2 fingerprint then match.
     // JPEG XL is on by default in this tag but off in Chrome 158 stable: its `image/jxl` in every page's Accept header
     // (and working JXL decoding) set us apart; measured against a stable 158 on google.com.
+    // Measured again on 159.0.8154.113 against Edge 159: still needed, and with it everything above still matches.
     a.push("--disable-features=TLSTrustAnchorIDs,NonMtcTrustAnchorIDs,AddTLSServerHandshakePadding,JXLImageFormat".into());
     let (cam, mic) = (media_file_ok(&m.camera_file, true), media_file_ok(&m.mic_file, false));
     if cam || mic {
@@ -349,16 +350,20 @@ fn gl_profile(id: &str) -> String {
 /// has no marker, so it is granted again).
 #[cfg(windows)]
 fn ensure_appcontainer_access(exe: &Path) {
-    let Some(dir) = exe.parent() else { return };
+    // The real folder: icacls on a junction changes the link only.
+    let Some(dir) = exe.parent().and_then(|d| d.canonicalize().ok()) else { return };
+    let dir = PathBuf::from(dir.to_string_lossy().trim_start_matches(r"\\?\"));
     let marker = dir.join(".appcontainer-acl");
-    if marker.exists() || !dir.join("VERSION").exists() {
+    // The marker names its folder: a copied folder brings the file along but not the permissions.
+    let granted = dir.to_string_lossy().into_owned();
+    if std::fs::read_to_string(&marker).is_ok_and(|m| m == granted) || !dir.join("VERSION").exists() {
         return;
     }
     let mut cmd = Command::new("icacls");
-    cmd.arg(dir).args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/C", "/Q"]);
+    cmd.arg(&dir).args(["/grant", "*S-1-15-2-1:(OI)(CI)(RX)", "*S-1-15-2-2:(OI)(CI)(RX)", "/T", "/C", "/Q"]);
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0000); // no console window
     if cmd.status().is_ok_and(|s| s.success()) {
-        let _ = std::fs::write(marker, "granted ALL APPLICATION PACKAGES read/execute");
+        let _ = std::fs::write(marker, granted);
     }
 }
 
@@ -525,6 +530,25 @@ pub fn export_cookies(conn: &Conn) -> Result<Vec<Value>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn appcontainer_access_reaches_a_copied_or_linked_folder() {
+        let root = std::env::temp_dir().join(format!("nebula-acl-{}", uuid::Uuid::new_v4()));
+        let (real, link) = (root.join("chromium"), root.join("link"));
+        std::fs::create_dir_all(&real).unwrap();
+        for f in ["VERSION", "chrome.exe"] {
+            std::fs::write(real.join(f), "x").unwrap();
+        }
+        std::fs::write(real.join(".appcontainer-acl"), r"E:\elsewhere\chromium").unwrap(); // came along with a copy
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&real).status().unwrap().success());
+        ensure_appcontainer_access(&link.join("chrome.exe"));
+        let acl = Command::new("icacls").arg(real.join("chrome.exe")).args(["/findsid", "*S-1-15-2-1"]).output().unwrap();
+        let found = String::from_utf8_lossy(&acl.stdout).contains("chrome.exe");
+        std::fs::remove_dir(&link).unwrap(); // the link itself, not what it points to
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(found, "no permission on the real file");
+    }
 
     #[cfg(windows)]
     #[test]
